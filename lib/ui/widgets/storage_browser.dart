@@ -331,65 +331,53 @@ class _StorageBrowserState extends State<StorageBrowser> {
           ),
 
           // ── Send button (appears when files are selected) ──
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 280),
-            transitionBuilder: (child, anim) => SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(0, 1),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: anim, curve: Curves.easeOutCubic)),
-              child: child,
+          if (_selectedPaths.isNotEmpty)
+            Container(
+              padding: EdgeInsets.fromLTRB(20, 16, 20, bottomPad + 16),
+              decoration: BoxDecoration(
+                color: Theme.of(context).scaffoldBackgroundColor,
+                border: Border(
+                  top: BorderSide(
+                    color: isDark
+                        ? Colors.white.withValues(alpha: 0.06)
+                        : Colors.black.withValues(alpha: 0.06),
+                  ),
+                ),
+              ),
+              child: AppAnimations.scaleOnTap(
+                onTap: () => Navigator.pop(context, _selectedPaths.toList()),
+                child: Container(
+                  height: 60,
+                  decoration: BoxDecoration(
+                    gradient: ext.primaryGradient,
+                    borderRadius: BorderRadius.circular(20),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Theme.of(context).primaryColor.withValues(alpha: 0.4),
+                        blurRadius: 20,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.send_rounded, color: Colors.white, size: 20),
+                      const SizedBox(width: 10),
+                      Text(
+                        'Send ${_selectedPaths.length} File${_selectedPaths.length == 1 ? '' : 's'}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
-            child: _selectedPaths.isNotEmpty
-                ? Container(
-                    key: const ValueKey('send'),
-                    padding: EdgeInsets.fromLTRB(20, 16, 20, bottomPad + 16),
-                    decoration: BoxDecoration(
-                      color: Theme.of(context).scaffoldBackgroundColor,
-                      border: Border(
-                        top: BorderSide(
-                          color: isDark
-                              ? Colors.white.withValues(alpha: 0.06)
-                              : Colors.black.withValues(alpha: 0.06),
-                        ),
-                      ),
-                    ),
-                    child: AppAnimations.scaleOnTap(
-                      onTap: () => Navigator.pop(context, _selectedPaths.toList()),
-                      child: Container(
-                        height: 60,
-                        decoration: BoxDecoration(
-                          gradient: ext.primaryGradient,
-                          borderRadius: BorderRadius.circular(20),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Theme.of(context).primaryColor.withValues(alpha: 0.4),
-                              blurRadius: 20,
-                              offset: const Offset(0, 8),
-                            ),
-                          ],
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(Icons.send_rounded, color: Colors.white, size: 20),
-                            const SizedBox(width: 10),
-                            Text(
-                              'Send ${_selectedPaths.length} File${_selectedPaths.length == 1 ? '' : 's'}',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 17,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.3,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  )
-                : const SizedBox.shrink(key: ValueKey('empty')),
-          ),
         ],
       ),
     );

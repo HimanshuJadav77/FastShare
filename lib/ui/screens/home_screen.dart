@@ -158,7 +158,7 @@ class HomeScreen extends ConsumerWidget {
           ),
 
           // ── App Bar ──
-          FsAppBar(title: 'FastShare'),
+          const FsAppBar(title: 'FastShare'),
         ],
       ),
     );

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
+import 'package:path/path.dart' as p;
 
 // ─── Commands sent to receiver isolate ───
 class ReceiverCmd {
@@ -255,34 +256,44 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
               
               if (type == 'OFFER_FILE') {
                 final id = h['id'] as String;
-                final name = h['name'] as String;
-                  final size = (h['size'] as num).toInt();
-                  final bIndex = (h['batch_index'] as num?)?.toInt() ?? 1;
-                  final bTotal = (h['batch_total'] as num?)?.toInt() ?? 1;
+                // Sanitize the file name to prevent path traversal vulnerability (Directory Climbing)
+                final rawName = h['name'] as String;
+                final name = p.basename(rawName);
+                final size = (h['size'] as num).toInt();
+                final bIndex = (h['batch_index'] as num?)?.toInt() ?? 1;
+                final bTotal = (h['batch_total'] as num?)?.toInt() ?? 1;
 
-                  final dir = Directory(saveDir);
-                  if (!dir.existsSync()) dir.createSync(recursive: true);
+                final dir = Directory(saveDir);
+                if (!dir.existsSync()) dir.createSync(recursive: true);
 
-                  final file = File('${dir.path}/$name');
-                  final exists = file.existsSync();
-                  int startChunk = 0;
-                  
+                final file = File('${dir.path}/$name');
+                final exists = file.existsSync();
+                int startChunk = 0;
+                
+                if (exists && autoResume) {
+                   startChunk = file.lengthSync() ~/ args.chunkSize;
+                   if (startChunk * args.chunkSize > size) {
+                     startChunk = 0;
+                     try { file.deleteSync(); } catch (_) {}
+                   }
+                } else if (exists) {
+                   try { file.deleteSync(); } catch (_) {}
+                }
+
+                if (!openFiles.containsKey(id)) {
+                  // Use FileMode.writeOnly for resume to allow random-access writes, and FileMode.write for new files
+                  final raf = file.openSync(mode: (exists && autoResume) ? FileMode.writeOnly : FileMode.write);
                   if (exists && autoResume) {
-                     startChunk = file.lengthSync() ~/ args.chunkSize;
-                     if (startChunk * args.chunkSize > size) {
-                       startChunk = 0;
-                       file.deleteSync();
-                     }
-                  } else if (exists) {
-                     file.deleteSync();
+                    // Truncate the file to startChunk * chunkSize, which cleanly deletes any trailing partial chunk data
+                    try {
+                      raf.truncateSync(startChunk * args.chunkSize);
+                    } catch (_) {}
                   }
-
-                  if (!openFiles.containsKey(id)) {
-                    openFiles[id] = file.openSync(mode: (exists && autoResume) ? FileMode.append : FileMode.write);
-                    fileSizes[id] = size;
-                    telemetryBytes[id] = startChunk * args.chunkSize;
-                    args.replyPort.send(ReceiverOfferMsg(id, name, size, bIndex, bTotal));
-                  }
+                  openFiles[id] = raf;
+                  fileSizes[id] = size;
+                  telemetryBytes[id] = startChunk * args.chunkSize;
+                  args.replyPort.send(ReceiverOfferMsg(id, name, size, bIndex, bTotal));
+                }
 
                 socket.write('{"type":"START_FROM","index":$startChunk}\n');
                 await socket.flush();
@@ -313,7 +324,41 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
         if (bufLen > 64 * 1024 * 1024) sub?.pause();  // if 64MB of backlogged chunks haven't written to disk, wait!
         process();
       },
-      onDone: () {}
+      onDone: () {
+        sub?.cancel();
+        try { socket.destroy(); } catch (_) {}
+        // Clean up open file if transfer aborted prematurely
+        if (activeFileId != null) {
+          final raf = openFiles.remove(activeFileId);
+          if (raf != null) {
+            try { raf.closeSync(); } catch (_) {}
+            writePromises.remove(activeFileId);
+            fileSizes.remove(activeFileId);
+            telemetryBytes.remove(activeFileId);
+            telemetryWindow.remove(activeFileId);
+            telemetryLastMs.remove(activeFileId);
+          }
+          args.replyPort.send(ReceiverTelemetryMsg(id: activeFileId!, bytesDone: 0, isError: true));
+          activeFileId = null;
+        }
+      },
+      onError: (e) {
+        sub?.cancel();
+        try { socket.destroy(); } catch (_) {}
+        if (activeFileId != null) {
+          final raf = openFiles.remove(activeFileId);
+          if (raf != null) {
+            try { raf.closeSync(); } catch (_) {}
+            writePromises.remove(activeFileId);
+            fileSizes.remove(activeFileId);
+            telemetryBytes.remove(activeFileId);
+            telemetryWindow.remove(activeFileId);
+            telemetryLastMs.remove(activeFileId);
+          }
+          args.replyPort.send(ReceiverTelemetryMsg(id: activeFileId!, bytesDone: 0, isError: true));
+          activeFileId = null;
+        }
+      }
     );
   });
 }

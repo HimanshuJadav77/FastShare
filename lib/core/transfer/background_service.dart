@@ -146,7 +146,7 @@ class BackgroundService {
           priority: Priority.low,
           showProgress: true,
           maxProgress: maxProgress > 0 ? maxProgress : 100,
-          progress: progress,
+          progress: progress.clamp(0, maxProgress > 0 ? maxProgress : 100),
           indeterminate: false,
           ongoing: true,
           onlyAlertOnce: true,
@@ -236,7 +236,6 @@ class BackgroundService {
             importance: Importance.high,
             priority: Priority.high,
             ongoing: false,
-            icon: 'ic_launcher',
           ),
         ),
       );

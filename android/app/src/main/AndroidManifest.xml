@@ -47,6 +47,12 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+
+        <!-- Foreground Service Registration for Background Transfers (Required for Android 14+) -->
+        <service
+            android:name="org.lucar98.flutter_foreground_task.impl.ForegroundService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
     </application>
     <queries>
         <intent>

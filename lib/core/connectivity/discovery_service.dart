@@ -9,6 +9,7 @@ class DiscoveryOrchestrator {
   final TcpServer tcpServer = TcpServer();
 
   final StreamController<List<DeviceModel>> _devicesController = StreamController.broadcast();
+  StreamSubscription? _wifiSubscription;
   Stream<List<DeviceModel>> get discoveredDevices => _devicesController.stream;
   List<DeviceModel> get currentDevices => wifiService.currentDevices;
 
@@ -18,8 +19,9 @@ class DiscoveryOrchestrator {
     // Start TCP server FIRST so peers can connect to us
     await tcpServer.start(localDevice.port);
 
+    _wifiSubscription?.cancel();
     // 1. Wi-Fi LAN Discovery (Primary)
-    wifiService.discoveredDevices.listen((devices) {
+    _wifiSubscription = wifiService.discoveredDevices.listen((devices) {
       _devicesController.add(devices);
     });
     await wifiService.startDiscovery(localDevice);
@@ -28,6 +30,8 @@ class DiscoveryOrchestrator {
   }
 
   void stopDiscovery() {
+    _wifiSubscription?.cancel();
+    _wifiSubscription = null;
     wifiService.stopDiscovery();
     tcpServer.stop(forceCloseClients: false);
     debugPrint('[ORCHESTRATOR] Discovery stopped.');

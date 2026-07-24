@@ -5,9 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:wifi_ftp/core/providers.dart';
 import 'package:wifi_ftp/ui/theme/app_theme.dart';
 import 'package:wifi_ftp/ui/theme/app_animations.dart';
-import 'package:wifi_ftp/core/transfer/file_transfer_service.dart';
 import 'package:wifi_ftp/ui/widgets/fs_app_bar.dart';
-import 'package:wifi_ftp/core/transfer/background_service.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -16,19 +14,6 @@ class SettingsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(settingsProvider);
     final ext = context.appColors;
-
-    final svc = FileTransferService();
-    svc.customDownloadPath = settings.downloadPath;
-    svc.chunkSize = settings.chunkSizeMB * 1024 * 1024;
-    svc.parallelStreams = settings.parallelStreams;
-    svc.dataPort = settings.dataPort;
-    svc.autoResume = settings.autoResume;
-
-    final conn = ref.watch(appConnectionProvider);
-    conn.orchestrator.wifiService.discoveryPort = settings.discoveryPort;
-    conn.orchestrator.wifiService.broadcastIntervalSeconds = settings.broadcastIntervalSeconds;
-
-    BackgroundService().showProgressEnabled = settings.showProgressNotification;
 
     return Scaffold(
       extendBodyBehindAppBar: true,

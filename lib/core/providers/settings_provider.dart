@@ -2,6 +2,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'dart:io';
+import 'package:wifi_ftp/core/transfer/file_transfer_service.dart';
+import 'package:wifi_ftp/core/networking/app_connection.dart';
+import 'package:wifi_ftp/core/transfer/background_service.dart';
 
 final settingsProvider = NotifierProvider<SettingsNotifier, SettingsState>(() {
   return SettingsNotifier();
@@ -134,13 +137,15 @@ class SettingsNotifier extends Notifier<SettingsState> {
       }
     }
 
+    final clampedStreams = Platform.isAndroid ? (parallelStreams ?? 3).clamp(1, 3) : (parallelStreams ?? 3);
+
     state = state.copyWith(
       deviceName: name,
       lastDeviceName: lastName,
       lastDeviceType: lastType,
       downloadPath: path,
       chunkSizeMB: chunkSizeMB ?? 4,
-      parallelStreams: parallelStreams ?? 3,
+      parallelStreams: clampedStreams,
       showProgressNotification: showNotif ?? true,
       keepScreenOn: keepScreen ?? true,
       discoveryPort: dPort ?? 45555,
@@ -149,24 +154,45 @@ class SettingsNotifier extends Notifier<SettingsState> {
       autoResume: resume ?? true,
       broadcastIntervalSeconds: bInterval ?? 1,
     );
+
+    _syncServicesWithSettings(state);
+  }
+
+  void _syncServicesWithSettings(SettingsState s) {
+    final svc = FileTransferService();
+    svc.customDownloadPath = s.downloadPath;
+    svc.chunkSize = s.chunkSizeMB * 1024 * 1024;
+    svc.parallelStreams = s.parallelStreams;
+    svc.dataPort = s.dataPort;
+    svc.autoResume = s.autoResume;
+
+    final conn = AppConnection();
+    conn.orchestrator.wifiService.discoveryPort = s.discoveryPort;
+    conn.orchestrator.wifiService.broadcastIntervalSeconds = s.broadcastIntervalSeconds;
+
+    BackgroundService().showProgressEnabled = s.showProgressNotification;
   }
 
   Future<void> setDownloadPath(String path) async {
     state = state.copyWith(downloadPath: path);
+    FileTransferService().customDownloadPath = path;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_downloadPathKey, path);
   }
 
   Future<void> setChunkSizeMB(int mb) async {
     state = state.copyWith(chunkSizeMB: mb);
+    FileTransferService().chunkSize = mb * 1024 * 1024;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_chunkSizeMBKey, mb);
   }
 
   Future<void> setParallelStreams(int count) async {
-    state = state.copyWith(parallelStreams: count.clamp(1, 6));
+    final clamped = Platform.isAndroid ? count.clamp(1, 3) : count.clamp(1, 6);
+    state = state.copyWith(parallelStreams: clamped);
+    FileTransferService().parallelStreams = clamped;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(_parallelStreamsKey, count.clamp(1, 6));
+    await prefs.setInt(_parallelStreamsKey, clamped);
   }
 
   Future<void> setShowProgressNotification(bool value) async {

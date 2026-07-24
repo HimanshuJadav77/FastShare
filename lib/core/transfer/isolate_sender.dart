@@ -91,6 +91,7 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
       fileId: args.fileId, bytesDone: bytesDone, speedBps: 0, isError: true,
     ));
     cmdPort.close();
+    Isolate.current.kill(priority: Isolate.immediate);
   }
 
   // ── 1. Handshake on primary socket ──

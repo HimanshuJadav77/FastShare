@@ -52,6 +52,7 @@ class FileTransferService {
   // Active receiver isolate
   Isolate? _receiverIsolate;
   SendPort? _receiverCmdPort;
+  StreamSubscription? _receiverReplySub;
 
   // ─────────────────────────── RECEIVER ───────────────────────────────────
 
@@ -89,7 +90,7 @@ class FileTransferService {
 
     _receiverIsolate = await Isolate.spawn(isolateReceiverEntry, args);
 
-    replyPort.listen((msg) {
+    _receiverReplySub = replyPort.listen((msg) {
       if (msg is SendPort) {
         _receiverCmdPort = msg;
       } else if (msg is String && msg.startsWith('ERROR:')) {
@@ -348,12 +349,24 @@ class FileTransferService {
     _receiving = false;
     _receiverCmdPort?.send(ReceiverCmd.stop);
     _receiverCmdPort = null;
+    _receiverReplySub?.cancel();
+    _receiverReplySub = null;
     
     // Give isolate time to flush sockets then kill
     Future.delayed(const Duration(milliseconds: 200), () {
        _receiverIsolate?.kill(priority: Isolate.immediate);
        _receiverIsolate = null;
     });
+  }
+
+  void stopAllSenders() {
+    for (final entry in _activeSenders.values) {
+      try {
+        entry.$2?.send(SenderCmd.cancel);
+        entry.$1.kill(priority: Isolate.immediate);
+      } catch (_) {}
+    }
+    _activeSenders.clear();
   }
 
   bool get isReceiving => _receiving;

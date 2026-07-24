@@ -73,7 +73,10 @@ class TcpServer {
                       _safeWrite(client, '${jsonEncode({'type': 'PONG'})}\n');
                     } else if (json['type'] == 'DISCONNECT') {
                       onPeerDisconnected?.call(client);
-                    } else if (json['type'] == 'CANCEL_TRANSFER' || json['type'] == 'PAUSE_TRANSFER' || json['type'] == 'RESUME_TRANSFER') {
+                    } else if (json['type'] == 'CANCEL_TRANSFER' || 
+                               json['type'] == 'PAUSE_TRANSFER' || 
+                               json['type'] == 'RESUME_TRANSFER' || 
+                               json['type'] == 'SESSION_FILES') {
                       onControlMessage?.call(json);
                     } else if (json['type'] == 'DATA_INIT') {
                       isDataSocket = true;

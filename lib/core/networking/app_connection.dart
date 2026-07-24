@@ -11,7 +11,14 @@ import 'package:wifi_ftp/core/transfer/background_service.dart';
 import 'package:wifi_ftp/core/providers.dart';
 import 'package:wifi_ftp/main.dart';
 
-enum ConnectionState { idle, discovering, connecting, connected, transferring, disconnected }
+enum ConnectionState {
+  idle,
+  discovering,
+  connecting,
+  connected,
+  transferring,
+  disconnected,
+}
 
 /// Pending incoming connection request waiting for user accept/reject
 class PendingConnectionRequest {
@@ -42,15 +49,26 @@ class AppConnection extends ChangeNotifier {
       final id = json['id'] as String? ?? '';
       if (type == 'PAUSE_TRANSFER') {
         // Remote device asked us to pause — stop the sender isolate if we are sending
-        try { FileTransferService().pauseSender(id); } catch (_) {}
+        try {
+          FileTransferService().pauseSender(id);
+        } catch (_) {}
         // Also update queue state so UI reflects paused on this side
-        try { _queue.pauseItem(id); } catch (_) {}
+        try {
+          _queue.pauseItem(id);
+        } catch (_) {}
       } else if (type == 'RESUME_TRANSFER') {
-        try { FileTransferService().resumeSender(id); } catch (_) {}
-        try { _queue.resumeItem(id); } catch (_) {}
+        try {
+          FileTransferService().resumeSender(id);
+        } catch (_) {}
+        try {
+          _queue.resumeItem(id);
+        } catch (_) {}
       } else if (type == 'CANCEL_TRANSFER') {
         try {
-          final itemName = appProviderContainer.read(transferQueueProvider).firstWhere((i) => i.id == id).fileName;
+          final itemName = appProviderContainer
+              .read(transferQueueProvider)
+              .firstWhere((i) => i.id == id)
+              .fileName;
           _queue.cancelItem(id);
           _showCancelledPopup(itemName);
         } catch (_) {}
@@ -75,15 +93,17 @@ class AppConnection extends ChangeNotifier {
   final DiscoveryOrchestrator orchestrator = DiscoveryOrchestrator();
   final FileTransferService fileTransfer = FileTransferService();
 
-  TransferQueueNotifier get _queue => appProviderContainer.read(transferQueueProvider.notifier);
-
+  TransferQueueNotifier get _queue =>
+      appProviderContainer.read(transferQueueProvider.notifier);
 
   // Getters
   ConnectionState get state => _state;
   DeviceModel? get connectedDevice => _connectedDevice;
   DeviceModel? get localDevice => _localDevice;
   PendingConnectionRequest? get pendingRequest => _pendingRequest;
-  bool get isConnected => _state == ConnectionState.connected || _state == ConnectionState.transferring;
+  bool get isConnected =>
+      _state == ConnectionState.connected ||
+      _state == ConnectionState.transferring;
   TcpServer get tcpServer => orchestrator.tcpServer;
 
   void _setState(ConnectionState newState) {
@@ -144,14 +164,25 @@ class AppConnection extends ChangeNotifier {
             _onRemoteDisconnect();
           } else if (type == 'PAUSE_TRANSFER') {
             // Remote asked us to stop sending — pause the sender isolate
-            try { FileTransferService().pauseSender(id); } catch (_) {}
-            try { _queue.pauseItem(id); } catch (_) {}
+            try {
+              FileTransferService().pauseSender(id);
+            } catch (_) {}
+            try {
+              _queue.pauseItem(id);
+            } catch (_) {}
           } else if (type == 'RESUME_TRANSFER') {
-            try { FileTransferService().resumeSender(id); } catch (_) {}
-            try { _queue.resumeItem(id); } catch (_) {}
+            try {
+              FileTransferService().resumeSender(id);
+            } catch (_) {}
+            try {
+              _queue.resumeItem(id);
+            } catch (_) {}
           } else if (type == 'CANCEL_TRANSFER') {
             try {
-              final itemName = appProviderContainer.read(transferQueueProvider).firstWhere((i) => i.id == id).fileName;
+              final itemName = appProviderContainer
+                  .read(transferQueueProvider)
+                  .firstWhere((i) => i.id == id)
+                  .fileName;
               _queue.cancelItem(id);
               _showCancelledPopup(itemName);
             } catch (_) {}
@@ -190,14 +221,20 @@ class AppConnection extends ChangeNotifier {
   void sendSessionFiles(List<TransferItem> items) {
     if (_controlSocket == null) return;
     try {
-      final filesJson = items.map((i) => {
-        'id': i.id,
-        'name': i.fileName,
-        'size': i.fileSize,
-        'batch_index': i.batchIndex,
-        'batch_total': i.batchTotal,
-      }).toList();
-      _controlSocket!.write('${jsonEncode({'type': 'SESSION_FILES', 'files': filesJson})}\n');
+      final filesJson = items
+          .map(
+            (i) => {
+              'id': i.id,
+              'name': i.fileName,
+              'size': i.fileSize,
+              'batch_index': i.batchIndex,
+              'batch_total': i.batchTotal,
+            },
+          )
+          .toList();
+      _controlSocket!.write(
+        '${jsonEncode({'type': 'SESSION_FILES', 'files': filesJson})}\n',
+      );
     } catch (e) {
       debugPrint('[CONNECTION] Failed to send session files: $e');
     }
@@ -220,7 +257,9 @@ class AppConnection extends ChangeNotifier {
         backgroundColor: Theme.of(ctx).scaffoldBackgroundColor,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Text('Transfer Cancelled'),
-        content: Text('"$fileName" was cancelled by ${connectedDevice?.deviceName ?? "the other device"}.'),
+        content: Text(
+          '"$fileName" was cancelled by ${connectedDevice?.deviceName ?? "the other device"}.',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
@@ -233,19 +272,21 @@ class AppConnection extends ChangeNotifier {
 
   void _onRemoteDisconnect() {
     if (!isConnected && _state != ConnectionState.connecting) return;
-    
+
     _heartbeatFailures = 0;
-    
+
     final wasDevice = _connectedDevice?.deviceName ?? 'Unknown';
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _controlSocketSub?.cancel();
     _controlSocketSub = null;
-    
-    try { _controlSocket?.destroy(); } catch (_) {}
+
+    try {
+      _controlSocket?.destroy();
+    } catch (_) {}
     _controlSocket = null;
     _connectedDevice = null;
-    
+
     // Mark all active transfers as failed (preserves bytes for resume)
     final queue = appProviderContainer.read(transferQueueProvider);
     for (final item in queue) {
@@ -255,6 +296,7 @@ class AppConnection extends ChangeNotifier {
     }
 
     fileTransfer.stopReceiver();
+    fileTransfer.stopAllSenders();
     BackgroundService().showDisconnectionNotification(wasDevice);
     _setState(ConnectionState.disconnected);
     debugPrint('[CONNECTION] Remote disconnected: $wasDevice');
@@ -262,14 +304,24 @@ class AppConnection extends ChangeNotifier {
 
   // ─── Incoming connection handler ───
 
-  void _onIncomingPeerConnected(String remoteIp, int remotePort, String deviceName, String deviceId, Socket socket) {
+  void _onIncomingPeerConnected(
+    String remoteIp,
+    int remotePort,
+    String deviceName,
+    String deviceId,
+    Socket socket,
+  ) {
     if (isConnected) {
-      debugPrint('[CONNECTION] Already connected, rejecting incoming from $deviceName');
+      debugPrint(
+        '[CONNECTION] Already connected, rejecting incoming from $deviceName',
+      );
       _rejectSocket(socket);
       return;
     }
 
-    debugPrint('[CONNECTION] Incoming request from $deviceName @ $remoteIp — showing dialog');
+    debugPrint(
+      '[CONNECTION] Incoming request from $deviceName @ $remoteIp — showing dialog',
+    );
 
     _pendingRequest = PendingConnectionRequest(
       deviceName: deviceName,
@@ -300,13 +352,20 @@ class AppConnection extends ChangeNotifier {
         backgroundColor: Theme.of(ctx).scaffoldBackgroundColor,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: Theme.of(ctx).dividerColor.withValues(alpha: 0.2)),
+          side: BorderSide(
+            color: Theme.of(ctx).dividerColor.withValues(alpha: 0.2),
+          ),
         ),
         title: const Row(
           children: [
             Icon(Icons.devices, color: Colors.white, size: 22),
             SizedBox(width: 10),
-            Flexible(child: Text('Connection Request', style: TextStyle(color: Colors.white, fontSize: 18))),
+            Flexible(
+              child: Text(
+                'Connection Request',
+                style: TextStyle(color: Colors.white, fontSize: 18),
+              ),
+            ),
           ],
         ),
         content: Column(
@@ -320,7 +379,10 @@ class AppConnection extends ChangeNotifier {
             const SizedBox(height: 8),
             Text(
               'Allow this device to send and receive files?',
-              style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 14),
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.6),
+                fontSize: 14,
+              ),
             ),
           ],
         ),
@@ -330,7 +392,7 @@ class AppConnection extends ChangeNotifier {
               Navigator.pop(dialogCtx);
               rejectPendingConnection();
             },
-            child: const Text('REJECT', style: TextStyle(color: Colors.red)),
+            child: const Text('Reject', style: TextStyle(color: Colors.red)),
           ),
           ElevatedButton(
             onPressed: () {
@@ -338,7 +400,7 @@ class AppConnection extends ChangeNotifier {
               acceptPendingConnection();
             },
             style: ElevatedButton.styleFrom(backgroundColor: Colors.green),
-            child: const Text('ACCEPT', style: TextStyle(color: Colors.white)),
+            child: const Text('Accept', style: TextStyle(color: Colors.white)),
           ),
         ],
       ),
@@ -352,7 +414,9 @@ class AppConnection extends ChangeNotifier {
 
     // Send OK
     try {
-      req.socket.write('${jsonEncode({'type': 'OK', 'message': 'Connected'})}\n');
+      req.socket.write(
+        '${jsonEncode({'type': 'OK', 'message': 'Connected'})}\n',
+      );
       debugPrint('[CONNECTION] Sent OK to ${req.deviceName}');
     } catch (e) {
       debugPrint('[CONNECTION] Failed to send OK: $e');
@@ -370,18 +434,18 @@ class AppConnection extends ChangeNotifier {
       port: 45556,
     );
     _controlSocket = req.socket;
-    
+
     // FOR INCOMING CONNECTIONS:
     // We DO NOT call _monitorControlSocket(req.socket) because TcpServer
-    // is already listening to this socket. TcpServer will trigger 
+    // is already listening to this socket. TcpServer will trigger
     // onPeerDisconnected if it closes or sends DISCONNECT.
-    
+
     _startHeartbeat(req.socket);
-    
+
     // Start file receiver + set device name for popups
     fileTransfer.connectedDeviceName = req.deviceName;
     fileTransfer.startReceiver();
-    
+
     _setState(ConnectionState.connected);
     debugPrint('[CONNECTION] Accepted connection from ${req.deviceName}');
   }
@@ -397,9 +461,13 @@ class AppConnection extends ChangeNotifier {
 
   void _rejectSocket(Socket socket) {
     try {
-      socket.write('${jsonEncode({'type': 'REJECTED', 'message': 'Connection rejected'})}\n');
+      socket.write(
+        '${jsonEncode({'type': 'REJECTED', 'message': 'Connection rejected'})}\n',
+      );
       Future.delayed(const Duration(milliseconds: 200), () {
-        try { socket.destroy(); } catch (_) {}
+        try {
+          socket.destroy();
+        } catch (_) {}
       });
     } catch (_) {}
   }
@@ -457,7 +525,8 @@ class AppConnection extends ChangeNotifier {
           final msg = utf8.decode(data).trim();
           if (msg.contains('"type":"OK"') || msg.contains('"type": "OK"')) {
             if (!completer.isCompleted) completer.complete(true);
-          } else if (msg.contains('"type":"REJECTED"') || msg.contains('"type": "REJECTED"')) {
+          } else if (msg.contains('"type":"REJECTED"') ||
+              msg.contains('"type": "REJECTED"')) {
             if (!completer.isCompleted) completer.complete(false);
           }
         },
@@ -479,11 +548,11 @@ class AppConnection extends ChangeNotifier {
         // REUSE the existing subscription — don't cancel & re-listen
         _monitorControlSocket(socket, existingSub: sub);
         _startHeartbeat(socket);
-        
+
         // Start file receiver + set device name for popups
         fileTransfer.connectedDeviceName = device.deviceName;
         fileTransfer.startReceiver();
-        
+
         _setState(ConnectionState.connected);
         debugPrint('[CONNECTION] Connected to ${device.deviceName}');
         return true;
@@ -509,7 +578,9 @@ class AppConnection extends ChangeNotifier {
         _heartbeatFailures = 0; // Success
       } catch (e) {
         _heartbeatFailures++;
-        debugPrint('[CONNECTION] Heartbeat failure ($_heartbeatFailures/3): $e');
+        debugPrint(
+          '[CONNECTION] Heartbeat failure ($_heartbeatFailures/3): $e',
+        );
         if (_heartbeatFailures >= 3) {
           _onRemoteDisconnect();
         }
@@ -522,18 +593,21 @@ class AppConnection extends ChangeNotifier {
     if (!isConnected && _state != ConnectionState.connecting) return;
     final wasDevice = _connectedDevice?.deviceName ?? 'Unknown';
     debugPrint('[CONNECTION] Disconnecting manually from $wasDevice...');
-    
+
     final socket = _controlSocket;
     _controlSocket = null;
-    
+
     if (socket != null) {
       try {
         socket.write('${jsonEncode({'type': 'DISCONNECT'})}\n');
-        socket.flush().then((_) {
-          socket.destroy();
-        }).catchError((_) {
-          socket.destroy();
-        });
+        socket
+            .flush()
+            .then((_) {
+              socket.destroy();
+            })
+            .catchError((_) {
+              socket.destroy();
+            });
       } catch (_) {
         socket.destroy();
       }
@@ -544,7 +618,7 @@ class AppConnection extends ChangeNotifier {
     _controlSocketSub?.cancel();
     _controlSocketSub = null;
     _connectedDevice = null;
-    
+
     fileTransfer.stopReceiver();
 
     // Reset active items to failed for resume later

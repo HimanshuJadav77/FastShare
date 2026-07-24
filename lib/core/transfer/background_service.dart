@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:wifi_ftp/core/networking/app_connection.dart';
 import 'package:wifi_ftp/core/providers.dart';
 import 'package:wifi_ftp/core/transfer/transfer_queue.dart';
 import 'package:wifi_ftp/main.dart';
@@ -13,8 +15,10 @@ class BackgroundService {
   final FlutterLocalNotificationsPlugin _notificationsPlugin = FlutterLocalNotificationsPlugin();
   bool _isInitialized = false;
 
-  /// Set to false via Settings → Progress Notification toggle to suppress progress updates.
   bool showProgressEnabled = true;
+
+  static const int connectionNotifId = 777;
+  static const int transferNotifId = 888;
 
   Future<void> init() async {
     if (_isInitialized) return;
@@ -26,7 +30,7 @@ class BackgroundService {
       androidNotificationOptions: AndroidNotificationOptions(
         channelId: 'fastshare_transfer_channel',
         channelName: 'File Transfers',
-        channelDescription: 'Maintains background file transfers',
+        channelDescription: 'Maintains background file transfers and connection status',
         channelImportance: NotificationChannelImportance.LOW,
         priority: NotificationPriority.LOW,
       ),
@@ -44,14 +48,85 @@ class BackgroundService {
 
     const AndroidInitializationSettings initAndroid = AndroidInitializationSettings('@mipmap/ic_launcher');
     const InitializationSettings initSettings = InitializationSettings(android: initAndroid);
-    await _notificationsPlugin.initialize(settings: initSettings);
+    
+    await _notificationsPlugin.initialize(
+      settings: initSettings,
+      onDidReceiveNotificationResponse: (details) async {
+        final conn = AppConnection();
+        final ctx = AppConnection.navigatorKey?.currentContext;
+
+        if (details.actionId == 'disconnect') {
+          conn.disconnect();
+        } else {
+          if (conn.isConnected && ctx != null) {
+            Navigator.pushNamed(ctx, '/dashboard');
+            // Ensure persistent notification remains active after tap
+            if (conn.connectedDevice != null) {
+              showConnectedNotification(conn.connectedDevice!.deviceName);
+            }
+          } else {
+            // App was closed or session ended — clear zombie notification & return to home
+            await _notificationsPlugin.cancel(id: connectionNotifId);
+            await FlutterForegroundTask.stopService();
+            if (ctx != null) {
+              Navigator.pushNamed(ctx, '/home');
+            }
+          }
+        }
+      },
+    );
+
+    // If app re-opened without an active connection, clean up leftover notifications from dead process
+    if (!AppConnection().isConnected) {
+      await _notificationsPlugin.cancel(id: connectionNotifId);
+      await FlutterForegroundTask.stopService();
+    }
 
     _isInitialized = true;
   }
 
-  /// [fileName] — file name only
-  /// [fileIndex] — 1-indexed current file (e.g. 1)
-  /// [totalFiles] — total files in batch (e.g. 5)
+  /// Show persistent connection notification when device pairs (ID 777)
+  Future<void> showConnectedNotification(String deviceName) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await FlutterForegroundTask.startService(
+        serviceId: connectionNotifId,
+        notificationTitle: 'Connected to $deviceName',
+        notificationText: 'Tap to view transfer dashboard',
+      );
+
+      await _notificationsPlugin.show(
+        id: connectionNotifId,
+        title: 'Connected to $deviceName',
+        body: 'FastShare session active • Tap to open transfer dashboard',
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            'fastshare_connection_channel',
+            'Connection Status',
+            channelDescription: 'Maintains background connection status',
+            importance: Importance.low,
+            priority: Priority.low,
+            ongoing: true,
+            onlyAlertOnce: true,
+            autoCancel: false,
+            actions: [
+              AndroidNotificationAction(
+                'open_dashboard',
+                'View Transfer',
+                showsUserInterface: true,
+              ),
+              AndroidNotificationAction(
+                'disconnect',
+                'Disconnect',
+                showsUserInterface: true,
+              ),
+            ],
+          ),
+        ),
+      );
+    } catch (_) {}
+  }
+
   Future<void> startBackgroundTransfer(String fileName, {int fileIndex = 1, int totalFiles = 1, int initialProgress = 0, int initialMax = 100}) async {
     if (!Platform.isAndroid) return;
     final shortName = _truncateName(fileName);
@@ -59,7 +134,7 @@ class BackgroundService {
     final pct = initialMax > 0 ? (initialProgress / initialMax * 100).toStringAsFixed(1) : '0.0';
     try {
       await FlutterForegroundTask.startService(
-        serviceId: 888,
+        serviceId: transferNotifId,
         notificationTitle: title,
         notificationText: '$shortName — $pct%',
       );
@@ -73,7 +148,6 @@ class BackgroundService {
     } catch (_) {}
   }
 
-  /// Update progress with session-wide context
   Future<void> updateProgress({
     required String fileName,
     required int bytesDone,
@@ -101,7 +175,6 @@ class BackgroundService {
     } catch (_) {}
   }
 
-  /// Truncates [name] to 10 visible chars + "…" for compact notification text.
   String _truncateName(String name) {
     if (name.length <= 10) return name;
     return '${name.substring(0, 10)}…';
@@ -118,11 +191,8 @@ class BackgroundService {
 
     final pct = maxProgress > 0 ? (progress / maxProgress * 100).toStringAsFixed(1) : '0.0';
     final shortName = _truncateName(fileName);
-    
-    // Collapsed line: "1 of 5 files • movie_sh… (42.3%)"
     final collapsedBody = '$fileIndex of $totalFiles files • $shortName ($pct%)';
     
-    // Expanded text: full file name + progress + upcoming files
     final queue = appProviderContainer.read(transferQueueProvider);
     final waiting = queue.where((i) => i.status == TransferItemStatus.waiting).toList();
     String expandedBody = '$fileName\n$pct% complete  •  ${_formatBytes(progress)} of ${_formatBytes(maxProgress)}';
@@ -134,7 +204,7 @@ class BackgroundService {
     }
 
     _notificationsPlugin.show(
-      id: 888,
+      id: transferNotifId,
       title: 'FastShare — Transferring ($fileIndex of $totalFiles)',
       body: collapsedBody,
       notificationDetails: NotificationDetails(
@@ -171,11 +241,10 @@ class BackgroundService {
     if (!Platform.isAndroid) return;
     try {
       await FlutterForegroundTask.stopService();
-      await _notificationsPlugin.cancel(id: 888);
+      await _notificationsPlugin.cancel(id: transferNotifId);
     } catch (_) {}
   }
 
-  /// Use id: 888 to overwrite the progress notification when complete
   Future<void> showCompletionNotification([String? customMessage]) async {
     if (!Platform.isAndroid) return;
     try {
@@ -196,7 +265,7 @@ class BackgroundService {
       if (completed.length > 8) expandedBody += '\n...and ${completed.length - 8} more';
 
       await _notificationsPlugin.show(
-        id: 888, // OVERWRITE the progress notification
+        id: transferNotifId,
         title: title,
         body: summary,
         notificationDetails: NotificationDetails(
@@ -224,15 +293,18 @@ class BackgroundService {
   Future<void> showDisconnectionNotification(String deviceName) async {
     if (!Platform.isAndroid) return;
     try {
+      await _notificationsPlugin.cancel(id: connectionNotifId);
+      await _notificationsPlugin.cancel(id: transferNotifId);
       await FlutterForegroundTask.stopService();
+
       await _notificationsPlugin.show(
-        id: 888,
+        id: 999,
         title: '❌ Disconnected',
         body: 'Connection with $deviceName was lost.',
         notificationDetails: const NotificationDetails(
           android: AndroidNotificationDetails(
-            'fastshare_transfer_channel',
-            'File Transfers',
+            'fastshare_disconnection_channel',
+            'Disconnection Alerts',
             importance: Importance.high,
             priority: Priority.high,
             ongoing: false,

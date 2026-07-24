@@ -1,13 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:wifi_ftp/core/data/models/device_model.dart';
 import 'package:wifi_ftp/core/connectivity/discovery_service.dart';
 import 'package:wifi_ftp/core/networking/tcp_server.dart';
+import 'package:wifi_ftp/core/networking/dialog_manager.dart';
 import 'package:wifi_ftp/core/transfer/file_transfer_service.dart';
 import 'package:wifi_ftp/core/transfer/transfer_queue.dart';
 import 'package:wifi_ftp/core/transfer/background_service.dart';
+import 'package:wifi_ftp/core/utilities/fast_logger.dart';
 import 'package:wifi_ftp/core/providers.dart';
 import 'package:wifi_ftp/main.dart';
 
@@ -20,7 +23,6 @@ enum ConnectionState {
   disconnected,
 }
 
-/// Pending incoming connection request waiting for user accept/reject
 class PendingConnectionRequest {
   final String deviceName;
   final String deviceId;
@@ -38,7 +40,6 @@ class PendingConnectionRequest {
 }
 
 class AppConnection extends ChangeNotifier {
-  // Singleton
   static final AppConnection _instance = AppConnection._internal();
   factory AppConnection() => _instance;
   AppConnection._internal() {
@@ -48,11 +49,9 @@ class AppConnection extends ChangeNotifier {
       final type = json['type'];
       final id = json['id'] as String? ?? '';
       if (type == 'PAUSE_TRANSFER') {
-        // Remote device asked us to pause — stop the sender isolate if we are sending
         try {
           FileTransferService().pauseSender(id);
         } catch (_) {}
-        // Also update queue state so UI reflects paused on this side
         try {
           _queue.pauseItem(id);
         } catch (_) {}
@@ -76,7 +75,6 @@ class AppConnection extends ChangeNotifier {
     };
   }
 
-  // State
   ConnectionState _state = ConnectionState.idle;
   DeviceModel? _connectedDevice;
   DeviceModel? _localDevice;
@@ -85,64 +83,97 @@ class AppConnection extends ChangeNotifier {
   PendingConnectionRequest? _pendingRequest;
   StreamSubscription? _controlSocketSub;
   int _heartbeatFailures = 0;
+  String _sessionToken = '';
 
-  // Global navigator key — set from main.dart
   static GlobalKey<NavigatorState>? navigatorKey;
 
-  // Services
   final DiscoveryOrchestrator orchestrator = DiscoveryOrchestrator();
   final FileTransferService fileTransfer = FileTransferService();
 
   TransferQueueNotifier get _queue =>
       appProviderContainer.read(transferQueueProvider.notifier);
 
-  // Getters
   ConnectionState get state => _state;
   DeviceModel? get connectedDevice => _connectedDevice;
   DeviceModel? get localDevice => _localDevice;
   PendingConnectionRequest? get pendingRequest => _pendingRequest;
+  String get sessionToken => _sessionToken;
   bool get isConnected =>
       _state == ConnectionState.connected ||
       _state == ConnectionState.transferring;
   TcpServer get tcpServer => orchestrator.tcpServer;
 
+  String _generateSessionToken() {
+    final rand = Random.secure();
+    final values = List<int>.generate(32, (i) => rand.nextInt(256));
+    return base64Url.encode(values);
+  }
+
   void _setState(ConnectionState newState) {
     _state = newState;
-    debugPrint('[CONNECTION] State → ${newState.name}');
+    FastLogger.info(
+      'Connection State ➔ ${newState.name}',
+      category: 'CONNECTION',
+    );
+
+    // Sync Riverpod State Machine
+    final smNotifier = appProviderContainer.read(
+      transferStateMachineProvider.notifier,
+    );
+    switch (newState) {
+      case ConnectionState.idle:
+        smNotifier.transitionTo(TransferState.idle);
+        break;
+      case ConnectionState.discovering:
+        smNotifier.transitionTo(TransferState.scanning);
+        break;
+      case ConnectionState.connecting:
+        smNotifier.transitionTo(TransferState.connecting);
+        break;
+      case ConnectionState.connected:
+        smNotifier.transitionTo(TransferState.connected);
+        break;
+      case ConnectionState.transferring:
+        smNotifier.transitionTo(TransferState.sending);
+        break;
+      case ConnectionState.disconnected:
+        smNotifier.transitionTo(TransferState.disconnected);
+        break;
+    }
+
     Future.microtask(() => notifyListeners());
   }
 
-  // ─── Listen on control socket for DISCONNECT / closure ───
-
-  /// Monitor an existing subscription for DISCONNECT / closure signals.
-  /// If [existingSub] is provided, we reuse it (for outgoing connections
-  /// where the socket stream was already listened to).
   void _monitorControlSocket(Socket socket, {StreamSubscription? existingSub}) {
     _controlSocketSub?.cancel();
     if (existingSub != null) {
-      // Reuse the existing subscription — swap its handlers
       _controlSocketSub = existingSub;
       existingSub.onData((data) {
         _handleControlData(data);
       });
       existingSub.onDone(() {
-        debugPrint('[CONNECTION] Control socket closed by remote');
+        FastLogger.info(
+          'Control socket closed by remote',
+          category: 'CONNECTION',
+        );
         _onRemoteDisconnect();
       });
       existingSub.onError((e) {
-        debugPrint('[CONNECTION] Control socket error: $e');
+        FastLogger.error('Control socket error: $e', category: 'CONNECTION');
         _onRemoteDisconnect();
       });
     } else {
-      // Fresh listen (for incoming connections where we own the socket)
       _controlSocketSub = socket.listen(
         (data) => _handleControlData(data),
         onDone: () {
-          debugPrint('[CONNECTION] Control socket closed by remote');
+          FastLogger.info(
+            'Control socket closed by remote',
+            category: 'CONNECTION',
+          );
           _onRemoteDisconnect();
         },
         onError: (e) {
-          debugPrint('[CONNECTION] Control socket error: $e');
+          FastLogger.error('Control socket error: $e', category: 'CONNECTION');
           _onRemoteDisconnect();
         },
       );
@@ -160,10 +191,12 @@ class AppConnection extends ChangeNotifier {
           final type = json['type'];
           final id = json['id'] as String? ?? '';
           if (type == 'DISCONNECT') {
-            debugPrint('[CONNECTION] Remote device sent DISCONNECT');
+            FastLogger.info(
+              'Remote device sent DISCONNECT',
+              category: 'CONNECTION',
+            );
             _onRemoteDisconnect();
           } else if (type == 'PAUSE_TRANSFER') {
-            // Remote asked us to stop sending — pause the sender isolate
             try {
               FileTransferService().pauseSender(id);
             } catch (_) {}
@@ -187,7 +220,6 @@ class AppConnection extends ChangeNotifier {
               _showCancelledPopup(itemName);
             } catch (_) {}
           } else if (type == 'SESSION_FILES') {
-            // Peer is sending us a list of files we are about to receive
             final files = json['files'] as List<dynamic>? ?? [];
             for (final f in files) {
               try {
@@ -212,9 +244,14 @@ class AppConnection extends ChangeNotifier {
   void sendTransferControl(String type, String id) {
     if (_controlSocket == null) return;
     try {
-      _controlSocket!.write('${jsonEncode({'type': type, 'id': id})}\n');
+      _controlSocket!.write(
+        '${jsonEncode({'type': type, 'id': id, 'token': _sessionToken})}\n',
+      );
     } catch (e) {
-      debugPrint('[CONNECTION] Failed to send control msg: $e');
+      FastLogger.error(
+        'Failed to send control msg: $e',
+        category: 'CONNECTION',
+      );
     }
   }
 
@@ -233,16 +270,22 @@ class AppConnection extends ChangeNotifier {
           )
           .toList();
       _controlSocket!.write(
-        '${jsonEncode({'type': 'SESSION_FILES', 'files': filesJson})}\n',
+        '${jsonEncode({'type': 'SESSION_FILES', 'files': filesJson, 'token': _sessionToken})}\n',
       );
     } catch (e) {
-      debugPrint('[CONNECTION] Failed to send session files: $e');
+      FastLogger.error(
+        'Failed to send session files: $e',
+        category: 'CONNECTION',
+      );
     }
   }
 
   void _onIncomingPeerDisconnected(Socket socket) {
     if (_controlSocket == socket) {
-      debugPrint('[CONNECTION] TcpServer reported incoming peer disconnected');
+      FastLogger.info(
+        'TcpServer reported incoming peer disconnected',
+        category: 'CONNECTION',
+      );
       _onRemoteDisconnect();
     }
   }
@@ -251,10 +294,11 @@ class AppConnection extends ChangeNotifier {
     final ctx = navigatorKey?.currentContext;
     if (ctx == null) return;
 
-    showDialog(
+    DialogManager().showAppDialog(
       context: ctx,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: Theme.of(ctx).scaffoldBackgroundColor,
+      tag: 'transfer_cancelled',
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: Theme.of(dialogCtx).scaffoldBackgroundColor,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Text('Transfer Cancelled'),
         content: Text(
@@ -262,7 +306,7 @@ class AppConnection extends ChangeNotifier {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: () => Navigator.pop(dialogCtx),
             child: const Text('OK'),
           ),
         ],
@@ -286,8 +330,8 @@ class AppConnection extends ChangeNotifier {
     } catch (_) {}
     _controlSocket = null;
     _connectedDevice = null;
+    _sessionToken = '';
 
-    // Mark all active transfers as failed (preserves bytes for resume)
     final queue = appProviderContainer.read(transferQueueProvider);
     for (final item in queue) {
       if (item.status == TransferItemStatus.transferring) {
@@ -299,10 +343,8 @@ class AppConnection extends ChangeNotifier {
     fileTransfer.stopAllSenders();
     BackgroundService().showDisconnectionNotification(wasDevice);
     _setState(ConnectionState.disconnected);
-    debugPrint('[CONNECTION] Remote disconnected: $wasDevice');
+    FastLogger.info('Remote disconnected: $wasDevice', category: 'CONNECTION');
   }
-
-  // ─── Incoming connection handler ───
 
   void _onIncomingPeerConnected(
     String remoteIp,
@@ -312,15 +354,17 @@ class AppConnection extends ChangeNotifier {
     Socket socket,
   ) {
     if (isConnected) {
-      debugPrint(
-        '[CONNECTION] Already connected, rejecting incoming from $deviceName',
+      FastLogger.info(
+        'Already connected, rejecting incoming from $deviceName',
+        category: 'CONNECTION',
       );
       _rejectSocket(socket);
       return;
     }
 
-    debugPrint(
-      '[CONNECTION] Incoming request from $deviceName @ $remoteIp — showing dialog',
+    FastLogger.info(
+      'Incoming connection request from $deviceName @ $remoteIp',
+      category: 'CONNECTION',
     );
 
     _pendingRequest = PendingConnectionRequest(
@@ -337,7 +381,10 @@ class AppConnection extends ChangeNotifier {
   void _showConnectionDialog() {
     final ctx = navigatorKey?.currentContext;
     if (ctx == null) {
-      debugPrint('[CONNECTION] No navigator context — auto-accepting');
+      FastLogger.info(
+        'No navigator context — auto-accepting connection',
+        category: 'CONNECTION',
+      );
       acceptPendingConnection();
       return;
     }
@@ -345,8 +392,9 @@ class AppConnection extends ChangeNotifier {
     final req = _pendingRequest;
     if (req == null) return;
 
-    showDialog(
+    DialogManager().showAppDialog(
       context: ctx,
+      tag: 'incoming_connection',
       barrierDismissible: false,
       builder: (dialogCtx) => AlertDialog(
         backgroundColor: Theme.of(ctx).scaffoldBackgroundColor,
@@ -412,18 +460,21 @@ class AppConnection extends ChangeNotifier {
     if (req == null) return;
     _pendingRequest = null;
 
-    // Send OK
+    _sessionToken = _generateSessionToken();
+
     try {
       req.socket.write(
-        '${jsonEncode({'type': 'OK', 'message': 'Connected'})}\n',
+        '${jsonEncode({'type': 'OK', 'message': 'Connected', 'token': _sessionToken})}\n',
       );
-      debugPrint('[CONNECTION] Sent OK to ${req.deviceName}');
+      FastLogger.info(
+        'Sent OK with session token to ${req.deviceName}',
+        category: 'CONNECTION',
+      );
     } catch (e) {
-      debugPrint('[CONNECTION] Failed to send OK: $e');
+      FastLogger.error('Failed to send OK: $e', category: 'CONNECTION');
       return;
     }
 
-    // Stop discovery
     orchestrator.wifiService.stopDiscovery();
 
     _connectedDevice = DeviceModel(
@@ -435,19 +486,19 @@ class AppConnection extends ChangeNotifier {
     );
     _controlSocket = req.socket;
 
-    // FOR INCOMING CONNECTIONS:
-    // We DO NOT call _monitorControlSocket(req.socket) because TcpServer
-    // is already listening to this socket. TcpServer will trigger
-    // onPeerDisconnected if it closes or sends DISCONNECT.
-
     _startHeartbeat(req.socket);
 
-    // Start file receiver + set device name for popups
     fileTransfer.connectedDeviceName = req.deviceName;
+    fileTransfer.sessionToken = _sessionToken;
     fileTransfer.startReceiver();
 
+    BackgroundService().showConnectedNotification(req.deviceName);
+
     _setState(ConnectionState.connected);
-    debugPrint('[CONNECTION] Accepted connection from ${req.deviceName}');
+    FastLogger.info(
+      'Accepted connection from ${req.deviceName}',
+      category: 'CONNECTION',
+    );
   }
 
   void rejectPendingConnection() {
@@ -455,7 +506,10 @@ class AppConnection extends ChangeNotifier {
     if (req == null) return;
     _pendingRequest = null;
     _rejectSocket(req.socket);
-    debugPrint('[CONNECTION] Rejected connection from ${req.deviceName}');
+    FastLogger.info(
+      'Rejected connection from ${req.deviceName}',
+      category: 'CONNECTION',
+    );
     Future.microtask(() => notifyListeners());
   }
 
@@ -472,8 +526,6 @@ class AppConnection extends ChangeNotifier {
     } catch (_) {}
   }
 
-  // ─── Discovery ───
-
   Future<void> startDiscovery(DeviceModel local) async {
     _localDevice = local;
     orchestrator.tcpServer.onPeerConnected = _onIncomingPeerConnected;
@@ -485,12 +537,10 @@ class AppConnection extends ChangeNotifier {
     orchestrator.stopDiscovery();
     if (_state == ConnectionState.discovering) {
       _state = ConnectionState.idle;
-      debugPrint('[CONNECTION] State → idle');
+      FastLogger.info('State ➔ idle', category: 'CONNECTION');
       Future.microtask(() => notifyListeners());
     }
   }
-
-  // ─── Outgoing connection ───
 
   Future<bool> connectToDevice(DeviceModel device) async {
     _setState(ConnectionState.connecting);
@@ -516,14 +566,22 @@ class AppConnection extends ChangeNotifier {
         'device_name': _localDevice?.deviceName ?? 'Unknown',
       });
       socket.write('$handshake\n');
-      debugPrint('[CONNECTION] Sent HELLO_PC to ${device.deviceName}');
+      FastLogger.info(
+        'Sent HELLO_PC to ${device.deviceName}',
+        category: 'CONNECTION',
+      );
 
       final completer = Completer<bool>();
-      // Listen once — we'll reuse this subscription for monitoring
       final sub = socket.listen(
         (data) {
           final msg = utf8.decode(data).trim();
           if (msg.contains('"type":"OK"') || msg.contains('"type": "OK"')) {
+            try {
+              final json = jsonDecode(msg);
+              if (json['token'] != null) {
+                _sessionToken = json['token'];
+              }
+            } catch (_) {}
             if (!completer.isCompleted) completer.complete(true);
           } else if (msg.contains('"type":"REJECTED"') ||
               msg.contains('"type": "REJECTED"')) {
@@ -545,16 +603,20 @@ class AppConnection extends ChangeNotifier {
 
       if (ok) {
         _connectedDevice = device;
-        // REUSE the existing subscription — don't cancel & re-listen
         _monitorControlSocket(socket, existingSub: sub);
         _startHeartbeat(socket);
 
-        // Start file receiver + set device name for popups
         fileTransfer.connectedDeviceName = device.deviceName;
+        fileTransfer.sessionToken = _sessionToken;
         fileTransfer.startReceiver();
 
+        BackgroundService().showConnectedNotification(device.deviceName);
+
         _setState(ConnectionState.connected);
-        debugPrint('[CONNECTION] Connected to ${device.deviceName}');
+        FastLogger.info(
+          'Connected to ${device.deviceName}',
+          category: 'CONNECTION',
+        );
         return true;
       } else {
         await sub.cancel();
@@ -563,7 +625,7 @@ class AppConnection extends ChangeNotifier {
         return false;
       }
     } catch (e) {
-      debugPrint('[CONNECTION] Failed: $e');
+      FastLogger.error('Connection failed: $e', category: 'CONNECTION');
       _setState(ConnectionState.disconnected);
       return false;
     }
@@ -572,27 +634,30 @@ class AppConnection extends ChangeNotifier {
   void _startHeartbeat(Socket socket) {
     _heartbeatTimer?.cancel();
     _heartbeatFailures = 0;
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       try {
         socket.write('${jsonEncode({'type': 'PING'})}\n');
-        _heartbeatFailures = 0; // Success
+        _heartbeatFailures = 0;
       } catch (e) {
         _heartbeatFailures++;
-        debugPrint(
-          '[CONNECTION] Heartbeat failure ($_heartbeatFailures/3): $e',
+        FastLogger.warning(
+          'Heartbeat failure ($_heartbeatFailures/2): $e',
+          category: 'CONNECTION',
         );
-        if (_heartbeatFailures >= 3) {
+        if (_heartbeatFailures >= 2) {
           _onRemoteDisconnect();
         }
       }
     });
   }
 
-  /// Explicitly disconnect — sends DISCONNECT message to remote peer first
   void disconnect() {
     if (!isConnected && _state != ConnectionState.connecting) return;
     final wasDevice = _connectedDevice?.deviceName ?? 'Unknown';
-    debugPrint('[CONNECTION] Disconnecting manually from $wasDevice...');
+    FastLogger.info(
+      'Disconnecting manually from $wasDevice...',
+      category: 'CONNECTION',
+    );
 
     final socket = _controlSocket;
     _controlSocket = null;
@@ -618,10 +683,12 @@ class AppConnection extends ChangeNotifier {
     _controlSocketSub?.cancel();
     _controlSocketSub = null;
     _connectedDevice = null;
+    _sessionToken = '';
 
     fileTransfer.stopReceiver();
+    fileTransfer.stopAllSenders();
+    BackgroundService().showDisconnectionNotification(wasDevice);
 
-    // Reset active items to failed for resume later
     final queue = appProviderContainer.read(transferQueueProvider);
     for (final item in queue) {
       if (item.status == TransferItemStatus.transferring) {

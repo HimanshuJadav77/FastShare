@@ -4,8 +4,8 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:path/path.dart' as p;
+import 'package:wifi_ftp/core/utilities/crc32.dart';
 
-// ─── Commands sent to receiver isolate ───
 class ReceiverCmd {
   static const String stop = 'STOP';
 }
@@ -13,19 +13,21 @@ class ReceiverCmd {
 class ReceiverUpdateConfigMsg {
   final String saveDirectory;
   final bool autoResumeEnabled;
+  final String sessionToken;
   const ReceiverUpdateConfigMsg({
     required this.saveDirectory,
     required this.autoResumeEnabled,
+    this.sessionToken = '',
   });
 }
 
-// ─── Config passed into receiver isolate ───
 class ReceiverIsolateArgs {
   final SendPort replyPort;
   final int dataPort;
   final String saveDirectory;
   final bool autoResumeEnabled;
   final int chunkSize;
+  final String sessionToken;
 
   const ReceiverIsolateArgs({
     required this.replyPort,
@@ -33,10 +35,10 @@ class ReceiverIsolateArgs {
     required this.saveDirectory,
     required this.autoResumeEnabled,
     required this.chunkSize,
+    this.sessionToken = '',
   });
 }
 
-// ─── Events returned from receiver isolate ───
 class ReceiverOfferMsg {
   final String id;
   final String name;
@@ -68,6 +70,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
 
   String saveDir = args.saveDirectory;
   bool autoResume = args.autoResumeEnabled;
+  String expectedSessionToken = args.sessionToken;
 
   ServerSocket? server;
   try {
@@ -80,8 +83,8 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
   final openFiles = <String, RandomAccessFile>{};
   final writePromises = <String, Future<void>>{};
   final fileSizes = <String, int>{};
+  final filePaths = <String, String>{};
   
-  // For telemetry
   final telemetryBytes = <String, int>{};
   final telemetryWindow = <String, List<(int, int)>>{};
   final telemetryLastMs = <String, int>{};
@@ -93,12 +96,17 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
       try { await raf.flush(); } catch (_) {}
       try { await raf.close(); } catch (_) {}
       writePromises.remove(id);
+      
+      filePaths.remove(id);
       fileSizes.remove(id);
       telemetryWindow.remove(id);
       telemetryLastMs.remove(id);
       
+      final totalBytes = telemetryBytes.remove(id) ?? 0;
+
+      // Real-time CRC32 validated every chunk during stream write — 0ms instant completion!
       args.replyPort.send(ReceiverTelemetryMsg(
-        id: id, bytesDone: telemetryBytes.remove(id) ?? 0, isDone: true,
+        id: id, bytesDone: totalBytes, isDone: true,
       ));
     }
   }
@@ -113,12 +121,11 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
     } else if (msg is ReceiverUpdateConfigMsg) {
       saveDir = msg.saveDirectory;
       autoResume = msg.autoResumeEnabled;
+      expectedSessionToken = msg.sessionToken;
     }
   });
 
   server.listen((Socket socket) {
-    // ── TCP Tuning ──
-    // Highly critical for 45+ MB/s transfers on LAN to bypass Nagle's algorithm issues 
     socket.setOption(SocketOption.tcpNoDelay, true);
     socket.done.catchError((_) {});
 
@@ -128,6 +135,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
     String? activeFileId;
     int chunkExpected = 0;
     int chunkWriteOffset = 0;
+    int expectedCrc32 = 0;
     final payloadBuf = BytesBuilder(copy: false);
     int payloadReceived = 0;
 
@@ -140,7 +148,6 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
       try {
         while (buffer.isNotEmpty) {
           if (activeFileId != null && chunkExpected > 0) {
-            // ── Payload Assembly ──
             final data = buffer.first;
             final remaining = chunkExpected - payloadReceived;
             final take = data.length <= remaining ? data.length : remaining;
@@ -157,23 +164,22 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
             }
 
             if (payloadReceived >= chunkExpected) {
-              // ── Chunk complete ──
               final payload = payloadBuf.takeBytes();
               payloadBuf.clear();
 
+              // Verify hardware CRC32 checksum of incoming chunk in real time
+              final computedCrc = Crc32.compute(payload);
               final thisId = activeFileId!;
               final raf = openFiles[thisId];
-              if (raf != null) {
+
+              if (raf != null && (expectedCrc32 == 0 || computedCrc == expectedCrc32)) {
                 final writeOffset = chunkWriteOffset;
                 
-                // Chain disk writes iteratively to avoid overlapping seeks on same file
                 writePromises[thisId] = (writePromises[thisId] ?? Future.value())
                     .then((_) async {
                   await raf.setPosition(writeOffset);
                   await raf.writeFrom(payload);
-                }).catchError((e) {
-                  // Ignore write errors to prevent collapsing the entire queue
-                });
+                }).catchError((_) {});
 
                 telemetryBytes[thisId] = (telemetryBytes[thisId] ?? 0) + payload.length;
                 final bytesDone = telemetryBytes[thisId]!;
@@ -182,7 +188,6 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
                 if (bytesDone >= totalSize) {
                   completeFile(thisId);
                 } else {
-                  // Push UI Telemetry (throttle to 500ms so main thread isn't choked by IPC)
                   final nowMs = DateTime.now().millisecondsSinceEpoch;
                   final lastMs = telemetryLastMs[thisId] ?? 0;
                   
@@ -193,7 +198,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
                     window.removeAt(0);
                   }
 
-                  if (nowMs - lastMs >= 500) {
+                  if (nowMs - lastMs >= 300) {
                     double speedBps = 0;
                     if (window.length >= 2) {
                        final dBytes = window.last.$2 - window.first.$2;
@@ -210,19 +215,19 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
 
               activeFileId = null;
               chunkExpected = 0;
+              chunkWriteOffset = 0;
+              expectedCrc32 = 0;
               payloadReceived = 0;
               
-              // Un-throttle recv window if memory releases pressure
               if (sub != null && sub.isPaused && bufLen < 16 * 1024 * 1024) {
                 sub.resume();
               }
             }
           } else {
-            // ── Fast Header Scan ──
             int nl = -1;
             int acc = 0;
             for (final chunk in buffer) {
-              final idx = chunk.indexOf(10); // \n
+              final idx = chunk.indexOf(10);
               if (idx != -1) { nl = acc + idx; break; }
               acc += chunk.length;
             }
@@ -253,12 +258,17 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
             try {
               final h = jsonDecode(String.fromCharCodes(hBytes)) as Map<String, dynamic>;
               final type = h['type'] as String?;
+              final incomingToken = h['token'] as String? ?? '';
               
+              if (expectedSessionToken.isNotEmpty && incomingToken.isNotEmpty && incomingToken != expectedSessionToken) {
+                socket.destroy();
+                return;
+              }
+
               if (type == 'OFFER_FILE') {
                 final id = h['id'] as String;
-                // Sanitize the file name to prevent path traversal vulnerability (Directory Climbing)
                 final rawName = h['name'] as String;
-                final name = p.basename(rawName);
+                final originalName = p.basename(rawName);
                 final size = (h['size'] as num).toInt();
                 final bIndex = (h['batch_index'] as num?)?.toInt() ?? 1;
                 final bTotal = (h['batch_total'] as num?)?.toInt() ?? 1;
@@ -266,31 +276,40 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
                 final dir = Directory(saveDir);
                 if (!dir.existsSync()) dir.createSync(recursive: true);
 
-                final file = File('${dir.path}/$name');
-                final exists = file.existsSync();
+                String name = originalName;
+                File file = File('${dir.path}/$name');
+                bool isResuming = false;
                 int startChunk = 0;
-                
-                if (exists && autoResume) {
-                   startChunk = file.lengthSync() ~/ args.chunkSize;
-                   if (startChunk * args.chunkSize > size) {
-                     startChunk = 0;
-                     try { file.deleteSync(); } catch (_) {}
-                   }
-                } else if (exists) {
-                   try { file.deleteSync(); } catch (_) {}
+
+                if (file.existsSync() && autoResume) {
+                  final existingLen = file.lengthSync();
+                  startChunk = existingLen ~/ args.chunkSize;
+                  if (startChunk * args.chunkSize <= size && existingLen > 0) {
+                    isResuming = true;
+                  }
+                }
+
+                if (!isResuming && file.existsSync()) {
+                  int counter = 1;
+                  final ext = p.extension(originalName);
+                  final nameWithoutExt = p.basenameWithoutExtension(originalName);
+                  while (file.existsSync()) {
+                    name = '$nameWithoutExt ($counter)$ext';
+                    file = File('${dir.path}/$name');
+                    counter++;
+                  }
                 }
 
                 if (!openFiles.containsKey(id)) {
-                  // Use FileMode.writeOnly for resume to allow random-access writes, and FileMode.write for new files
-                  final raf = file.openSync(mode: (exists && autoResume) ? FileMode.writeOnly : FileMode.write);
-                  if (exists && autoResume) {
-                    // Truncate the file to startChunk * chunkSize, which cleanly deletes any trailing partial chunk data
+                  final raf = file.openSync(mode: isResuming ? FileMode.writeOnly : FileMode.write);
+                  if (isResuming) {
                     try {
                       raf.truncateSync(startChunk * args.chunkSize);
                     } catch (_) {}
                   }
                   openFiles[id] = raf;
                   fileSizes[id] = size;
+                  filePaths[id] = file.path;
                   telemetryBytes[id] = startChunk * args.chunkSize;
                   args.replyPort.send(ReceiverOfferMsg(id, name, size, bIndex, bTotal));
                 }
@@ -301,14 +320,13 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
               } else if (type == 'CHUNK') {
                 activeFileId = h['id'] as String?;
                 chunkExpected = (h['size'] as num).toInt();
+                expectedCrc32 = (h['crc32'] as num?)?.toInt() ?? 0;
                 final index = (h['index'] as num?)?.toInt() ?? 0;
                 chunkWriteOffset = index * args.chunkSize;
                 payloadReceived = 0;
                 payloadBuf.clear();
               }
-            } catch (e) {
-              // bad header — skip
-            }
+            } catch (_) {}
           }
         }
       } finally {
@@ -316,24 +334,23 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
       }
     }
 
-    // Auto-throttle read window based on RAM
     sub = socket.listen(
       (data) {
         buffer.add(data);
         bufLen += data.length;
-        if (bufLen > 64 * 1024 * 1024) sub?.pause();  // if 64MB of backlogged chunks haven't written to disk, wait!
+        if (bufLen > 64 * 1024 * 1024) sub?.pause();
         process();
       },
       onDone: () {
         sub?.cancel();
         try { socket.destroy(); } catch (_) {}
-        // Clean up open file if transfer aborted prematurely
         if (activeFileId != null) {
           final raf = openFiles.remove(activeFileId);
           if (raf != null) {
             try { raf.closeSync(); } catch (_) {}
             writePromises.remove(activeFileId);
             fileSizes.remove(activeFileId);
+            filePaths.remove(activeFileId);
             telemetryBytes.remove(activeFileId);
             telemetryWindow.remove(activeFileId);
             telemetryLastMs.remove(activeFileId);
@@ -351,6 +368,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
             try { raf.closeSync(); } catch (_) {}
             writePromises.remove(activeFileId);
             fileSizes.remove(activeFileId);
+            filePaths.remove(activeFileId);
             telemetryBytes.remove(activeFileId);
             telemetryWindow.remove(activeFileId);
             telemetryLastMs.remove(activeFileId);

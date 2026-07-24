@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:wifi_ftp/core/utilities/fast_logger.dart';
 
 class TcpServer {
   ServerSocket? _serverSocket;
@@ -9,54 +10,54 @@ class TcpServer {
   final Set<Socket> _dataSockets = {};
   final StreamController<Map<String, dynamic>> _messageController = StreamController.broadcast();
 
-  /// Called when a remote peer connects and sends HELLO_PC
   void Function(String remoteIp, int remotePort, String deviceName, String deviceId, Socket socket)? onPeerConnected;
-  
-  /// Called when an incoming peer disconnects or sends DISCONNECT
   void Function(Socket socket)? onPeerDisconnected;
-
-  /// Called for all incoming JSON messages
   void Function(Map<String, dynamic> message)? onControlMessage;
 
   Stream<Map<String, dynamic>> get messages => _messageController.stream;
   bool get isRunning => _serverSocket != null;
 
+  static const int _maxControlBufferBytes = 16 * 1024; // 16 KB buffer limit per control line
+
   Future<void> start(int port) async {
     if (_serverSocket != null) {
-      debugPrint('[TCP-SERVER] Already running.');
+      FastLogger.info('TCP Server already running.', category: 'TCP-SERVER');
       return;
     }
 
     try {
       _serverSocket = await ServerSocket.bind(InternetAddress.anyIPv4, port);
-      debugPrint('[TCP-SERVER] Listening on port $port');
+      FastLogger.info('Listening on port $port', category: 'TCP-SERVER');
 
       _serverSocket!.listen((Socket client) {
-        debugPrint('[TCP-SERVER] New connection from ${client.remoteAddress.address}:${client.remotePort}');
+        FastLogger.info('New connection from ${client.remoteAddress.address}:${client.remotePort}', category: 'TCP-SERVER');
         _clients.add(client);
         client.done.catchError((_) {});
 
-        // Buffer for text-based control messages
         final List<int> rawBuffer = [];
         bool isDataSocket = false;
 
         client.listen(
           (Uint8List data) {
-            // If this socket has been promoted to a data socket, handle binary directly
             if (isDataSocket) {
               _handleBinaryData(data, client);
               return;
             }
 
-            // Try to parse as text control message
             rawBuffer.addAll(data);
 
-            // New Robust Logic: Only clear buffer for what we actually parsed
+            // Buffer Overflow Guard
+            if (rawBuffer.length > _maxControlBufferBytes) {
+              FastLogger.warning('Control buffer size limit exceeded (${rawBuffer.length} B). Closing connection.', category: 'TCP-SERVER');
+              rawBuffer.clear();
+              client.destroy();
+              return;
+            }
+
             try {
               final String decoded = utf8.decode(rawBuffer, allowMalformed: true);
               if (decoded.contains('\n')) {
                 final lines = decoded.split('\n');
-                // The last element is either empty or a partial line
                 final String partialLine = lines.last;
                 
                 for (int i = 0; i < lines.length - 1; i++) {
@@ -65,7 +66,7 @@ class TcpServer {
                   
                   try {
                     final json = jsonDecode(line) as Map<String, dynamic>;
-                    debugPrint('[TCP-SERVER] Signal: ${json['type']}');
+                    FastLogger.debug('Signal: ${json['type']}', category: 'TCP-SERVER');
                     
                     if (json['type'] == 'HELLO_PC') {
                       onPeerConnected?.call(client.remoteAddress.address, client.remotePort, json['device_name'] ?? 'Unknown', json['device_id'] ?? '', client);
@@ -81,40 +82,36 @@ class TcpServer {
                     } else if (json['type'] == 'DATA_INIT') {
                       isDataSocket = true;
                       _dataSockets.add(client);
-                      // Hand over the REMAINING buffer to binary mode if any
                       rawBuffer.clear();
                       if (partialLine.isNotEmpty) {
                         _handleBinaryData(Uint8List.fromList(utf8.encode(partialLine)), client);
                       }
-                      return; // Exit loop, promoted to binary
+                      return;
                     }
                     
                     if (!_messageController.isClosed) _messageController.add(json);
                   } catch (e) {
-                    debugPrint('[TCP-SERVER] JSON Error: $e');
+                    FastLogger.warning('JSON Decode Error: $e', category: 'TCP-SERVER');
                   }
                 }
                 
-                // Keep only the partial line in the buffer
                 rawBuffer.clear();
                 rawBuffer.addAll(utf8.encode(partialLine));
               }
             } catch (e) {
-              debugPrint('[TCP-SERVER] Decode Error (ignoring malformed): $e');
+              FastLogger.warning('Decode Error: $e', category: 'TCP-SERVER');
             }
           },
           onDone: () {
             try {
-              debugPrint('[TCP-SERVER] Client disconnected: ${client.remoteAddress.address}');
-            } catch (_) {
-              debugPrint('[TCP-SERVER] Client disconnected');
-            }
+              FastLogger.info('Client disconnected: ${client.remoteAddress.address}', category: 'TCP-SERVER');
+            } catch (_) {}
             onPeerDisconnected?.call(client);
             _clients.remove(client);
             _dataSockets.remove(client);
           },
           onError: (e) {
-            debugPrint('[TCP-SERVER] Client error: $e');
+            FastLogger.error('Client socket error: $e', category: 'TCP-SERVER');
             onPeerDisconnected?.call(client);
             _clients.remove(client);
             _dataSockets.remove(client);
@@ -122,20 +119,19 @@ class TcpServer {
         );
       });
     } catch (e) {
-      debugPrint('[TCP-SERVER] FAILED to start: $e');
+      FastLogger.error('FAILED to start TCP server: $e', category: 'TCP-SERVER');
     }
   }
 
   void _handleBinaryData(Uint8List data, Socket client) {
-    // Binary chunk data received - will be wired to ChunkReceiver later
-    debugPrint('[TCP-SERVER] Binary data received: ${data.length} bytes');
+    FastLogger.debug('Binary data received: ${data.length} bytes', category: 'TCP-SERVER');
   }
 
   void _safeWrite(Socket client, String message) {
     try {
       client.write(message);
     } catch (e) {
-      debugPrint('[TCP-SERVER] Write failed (sink closed): $e');
+      FastLogger.warning('Write failed (sink closed): $e', category: 'TCP-SERVER');
     }
   }
 
@@ -149,6 +145,6 @@ class TcpServer {
     }
     _serverSocket?.close();
     _serverSocket = null;
-    debugPrint('[TCP-SERVER] Stopped.');
+    FastLogger.info('TCP Server Stopped.', category: 'TCP-SERVER');
   }
 }

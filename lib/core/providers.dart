@@ -5,6 +5,7 @@ import 'package:wifi_ftp/core/transfer/transfer_history.dart';
 export 'package:wifi_ftp/core/providers/theme_provider.dart';
 export 'package:wifi_ftp/core/providers/settings_provider.dart';
 export 'package:wifi_ftp/core/providers/transfer_queue_provider.dart';
+export 'package:wifi_ftp/core/transfer/transfer_state_machine.dart';
 
 // Global singleton connection — reactive across the entire app
 final appConnectionProvider = Provider((ref) {

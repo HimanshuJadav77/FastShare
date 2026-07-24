@@ -10,51 +10,40 @@ import 'package:wifi_ftp/core/transfer/transfer_telemetry.dart';
 import 'package:wifi_ftp/core/transfer/isolate_sender.dart';
 import 'package:wifi_ftp/core/transfer/isolate_receiver.dart';
 import 'package:wifi_ftp/core/transfer/background_service.dart';
+import 'package:wifi_ftp/core/networking/dialog_manager.dart';
+import 'package:wifi_ftp/core/utilities/fast_logger.dart';
 import 'package:wifi_ftp/core/providers.dart';
 import 'package:wifi_ftp/main.dart';
 import 'package:storage_space/storage_space.dart';
 
-/// High-performance file transfer coordinator.
-///
-/// SENDER  → background Dart Isolate owns all sockets end-to-end.
-///           No per-chunk SHA-256. 4 MB chunks. Flush only every 32 MB.
-///
-/// RECEIVER → background Dart Isolate handles socket I/O + Direct to Disk.
-///            Prevents thousands of JSON/Buffer ops from choking UI thread.
-///            UI updates only through ValueNotifier — never ChangeNotifier hot path.
 class FileTransferService {
   static final FileTransferService _instance = FileTransferService._internal();
   factory FileTransferService() => _instance;
   FileTransferService._internal();
 
-  // ── Tuning ──────────────────────────────────────────────────────────────
   int dataPort = 45557;
-  int parallelStreams = 3;         // 3 streams is optimal for WiFi; 6 was overkill
-  int chunkSize = 4 * 1024 * 1024; // 4 MB — 4× fewer iterations vs 1 MB
+  int parallelStreams = 3;
+  int chunkSize = 4 * 1024 * 1024; // 4 MB
   bool autoResume = true;
-  // ────────────────────────────────────────────────────────────────────────
+  String sessionToken = '';
 
   TransferQueueNotifier get _queue => appProviderContainer.read(transferQueueProvider.notifier);
   TransferHistoryNotifier get _history => appProviderContainer.read(transferHistoryProvider.notifier);
   bool _receiving = false;
 
   String? customDownloadPath;
-
   static GlobalKey<NavigatorState>? navigatorKey;
   String connectedDeviceName = 'Unknown';
 
-  /// Per-item [TelemetryNotifier]. UI binds via [ValueListenableBuilder].
   final Map<String, TelemetryNotifier> telemetry = {};
-
-  // Active sender isolates
   final Map<String, (Isolate, SendPort?)> _activeSenders = {};
+  final Map<String, int> _retryCounts = {};
 
-  // Active receiver isolate
   Isolate? _receiverIsolate;
   SendPort? _receiverCmdPort;
   StreamSubscription? _receiverReplySub;
 
-  // ─────────────────────────── RECEIVER ───────────────────────────────────
+  // ─── RECEIVER ─────────────────────────────────────────────────────────────
 
   Future<void> startReceiver() async {
     if (_receiving) return;
@@ -84,8 +73,9 @@ class FileTransferService {
       replyPort: replyPort.sendPort,
       dataPort: dataPort,
       saveDirectory: saveDirStr,
-      autoResumeEnabled: autoResume, // Use setting value
+      autoResumeEnabled: autoResume,
       chunkSize: chunkSize,
+      sessionToken: sessionToken,
     );
 
     _receiverIsolate = await Isolate.spawn(isolateReceiverEntry, args);
@@ -94,13 +84,12 @@ class FileTransferService {
       if (msg is SendPort) {
         _receiverCmdPort = msg;
       } else if (msg is String && msg.startsWith('ERROR:')) {
-        debugPrint('[FILE-RX] $msg');
+        FastLogger.error('Receiver isolate error: $msg', category: 'FILE-RX');
         _receiving = false;
       } else if (msg is ReceiverOfferMsg) {
-        // Check for storage space first
         _hasEnoughSpace(msg.size).then((hasSpace) {
           if (!hasSpace) {
-             _showError('Storage Full', 'Not enough space to receive "${msg.name}".');
+             _showError('Storage Full', 'Not enough storage space to receive "${msg.name}".');
              _queue.failItem(msg.id);
              return;
           }
@@ -153,22 +142,23 @@ class FileTransferService {
               timestamp: DateTime.now(),
             )));
             
-            // If all items complete, show completion notification
             final queueList = appProviderContainer.read(transferQueueProvider);
             if (queueList.isNotEmpty && queueList.every((i) => i.status == TransferItemStatus.completed || i.status == TransferItemStatus.failed)) {
                BackgroundService().showCompletionNotification();
             }
+          } else if (msg.isError) {
+            t.markError();
+            _queue.failItem(msg.id);
           }
         }
       }
     });
 
-    debugPrint('[FILE-RX] Background Receiver Isolate active on port $dataPort');
+    FastLogger.info('Background Receiver Isolate active on port $dataPort', category: 'FILE-RX');
   }
 
   void updateReceiverConfig() {
     if (_receiverCmdPort != null) {
-      // Re-resolve in main thread and pass update
       Future(() async {
         final Directory dir;
         if (Platform.isAndroid) {
@@ -189,6 +179,7 @@ class FileTransferService {
         _receiverCmdPort!.send(ReceiverUpdateConfigMsg(
           saveDirectory: saveDirStr,
           autoResumeEnabled: autoResume,
+          sessionToken: sessionToken,
         ));
       });
     }
@@ -201,7 +192,7 @@ class FileTransferService {
     localFile: File(''),
   );
 
-  // ─────────────────────────── SENDER ─────────────────────────────────────
+  // ─── SENDER ─────────────────────────────────────────────────────────────
 
   String? _currentPeerIp;
 
@@ -247,7 +238,6 @@ class FileTransferService {
     telemetry[item.id] ??= TelemetryNotifier(fileSize: fileSize);
     telemetry[item.id]!.setState(TelemetryState.active);
 
-    // Compute resume offset from previously transferred bytes
     final resumeFromChunk = (item.bytesTransferred / chunkSize).floor();
 
     final replyPort = ReceivePort();
@@ -264,6 +254,7 @@ class FileTransferService {
       resumeFromChunk: resumeFromChunk,
       batchIndex: item.batchIndex,
       batchTotal: item.batchTotal,
+      sessionToken: sessionToken,
     );
 
     final isolate = await Isolate.spawn(isolateSenderEntry, args);
@@ -279,6 +270,7 @@ class FileTransferService {
           notifier.markDone();
           _queue.completeItem(item.id);
           _activeSenders.remove(item.id);
+          _retryCounts.remove(item.id);
           replyPort.close();
           unawaited(_history.addRecord(TransferRecord(
             fileName: item.fileName,
@@ -287,13 +279,28 @@ class FileTransferService {
             deviceName: connectedDeviceName,
             timestamp: DateTime.now(),
           )));
-          processQueue(); // Automatically start the next file!
+          processQueue();
         } else if (msg.isError) {
-          notifier.markError();
-          _queue.failItem(item.id);
-          _activeSenders.remove(item.id);
-          replyPort.close();
-          processQueue(); // Automatically start the next file!
+          // Controlled Retry Engine (Max 3 retries with exponential backoff)
+          final currentRetries = _retryCounts[item.id] ?? 0;
+          if (currentRetries < 3) {
+            _retryCounts[item.id] = currentRetries + 1;
+            final backoffSec = (1 << currentRetries); // 1s, 2s, 4s
+            FastLogger.warning('Retrying file transfer "${item.fileName}" (${currentRetries + 1}/3) after ${backoffSec}s backoff', category: 'FILE-TX');
+            _activeSenders.remove(item.id);
+            replyPort.close();
+            Future.delayed(Duration(seconds: backoffSec), () {
+              _sendSingleFile(peerIp, item);
+            });
+          } else {
+            FastLogger.error('File transfer "${item.fileName}" failed after 3 retries', category: 'FILE-TX');
+            notifier.markError();
+            _queue.failItem(item.id);
+            _activeSenders.remove(item.id);
+            _retryCounts.remove(item.id);
+            replyPort.close();
+            processQueue();
+          }
         } else {
           notifier.updateFromIsolate(msg.bytesDone, msg.speedBps);
           if (fileSize > 0) {
@@ -311,8 +318,6 @@ class FileTransferService {
     });
   }
 
-  // ── Transfer controls ──
-
   void pauseSender(String itemId) {
     _activeSenders[itemId]?.$2?.send(SenderCmd.pause);
     telemetry[itemId]?.setState(TelemetryState.paused);
@@ -325,18 +330,38 @@ class FileTransferService {
       telemetry[itemId]?.setState(TelemetryState.active);
       _queue.resumeItem(itemId);
     } else {
-      // Isolate is dead (disconnect/failure) — restart fresh from saved offset
       _queue.queueForResume(itemId);
       processQueue();
     }
   }
 
   void cancelSender(String itemId) {
-    _activeSenders[itemId]?.$2?.send(SenderCmd.cancel);
+    final entry = _activeSenders.remove(itemId);
+    if (entry != null) {
+      try {
+        entry.$2?.send(SenderCmd.cancel);
+        entry.$1.kill(priority: Isolate.immediate);
+      } catch (_) {}
+    }
     telemetry[itemId]?.markError();
     _queue.cancelItem(itemId);
-    _activeSenders.remove(itemId);
-    processQueue(); // Automatically start the next file if this was the active one!
+    _retryCounts.remove(itemId);
+    processQueue();
+  }
+
+  void forceRetrySender(String itemId) {
+    final entry = _activeSenders.remove(itemId);
+    if (entry != null) {
+      try {
+        entry.$2?.send(SenderCmd.cancel);
+        entry.$1.kill(priority: Isolate.immediate);
+      } catch (_) {}
+    }
+    _retryCounts.remove(itemId);
+    _queue.retryItem(itemId);
+    if (_currentPeerIp != null) {
+      processQueue();
+    }
   }
 
   void pauseAllSenders() {
@@ -352,7 +377,6 @@ class FileTransferService {
     _receiverReplySub?.cancel();
     _receiverReplySub = null;
     
-    // Give isolate time to flush sockets then kill
     Future.delayed(const Duration(milliseconds: 200), () {
        _receiverIsolate?.kill(priority: Isolate.immediate);
        _receiverIsolate = null;
@@ -377,7 +401,7 @@ class FileTransferService {
       final space = await getStorageSpace(lowOnSpaceThreshold: 200 * 1024 * 1024, fractionDigits: 2);
       return space.free >= bytes;
     } catch (e) {
-      debugPrint('[STORAGE] Check failed: $e');
+      FastLogger.warning('Storage check failed: $e', category: 'STORAGE');
       return true;
     }
   }
@@ -385,15 +409,16 @@ class FileTransferService {
   void _showError(String title, String message) {
     final ctx = navigatorKey?.currentContext;
     if (ctx == null) return;
-    showDialog(
+    DialogManager().showAppDialog(
       context: ctx,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: Theme.of(ctx).scaffoldBackgroundColor,
+      tag: 'transfer_error',
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: Theme.of(dialogCtx).scaffoldBackgroundColor,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: Text(title, style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
         content: Text(message),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+          TextButton(onPressed: () => Navigator.pop(dialogCtx), child: const Text('OK')),
         ],
       ),
     );

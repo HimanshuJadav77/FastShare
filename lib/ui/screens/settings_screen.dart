@@ -23,7 +23,6 @@ class SettingsScreen extends ConsumerWidget {
             child: ListView(
               padding: EdgeInsets.fromLTRB(20, FsAppBar.bodyTopPadding(context), 20, 40),
               children: [
-
                 // ─────────────────── DEVICE ──────────────────────────────────
                 _sectionHeader('DEVICE'),
                 _settingItem(context, ext,
@@ -40,7 +39,7 @@ class SettingsScreen extends ConsumerWidget {
                 const SizedBox(height: 24),
 
                 // ─────────────────── TRANSFER ────────────────────────────────
-                _sectionHeader('TRANSFER'),
+                _sectionHeader('TRANSFER CONFIGURATION'),
 
                 // Save location
                 _settingItem(context, ext,
@@ -56,11 +55,11 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 const SizedBox(height: 8),
 
-                // Chunk size
+                // Transfer Mode preset
                 _buildChunkSizeSelector(context, ref, settings.chunkSizeMB, ext),
                 const SizedBox(height: 8),
 
-                // Parallel streams
+                // Performance mode
                 _buildParallelStreamsSelector(context, ref, settings.parallelStreams, ext),
                 const SizedBox(height: 24),
 
@@ -69,7 +68,7 @@ class SettingsScreen extends ConsumerWidget {
                   _sectionHeader('NOTIFICATIONS'),
                   _buildToggleItem(context, ext,
                     title: 'Progress Notification',
-                    subtitle: 'Show transfer progress in status bar',
+                    subtitle: 'Show live transfer progress & actions in status bar',
                     icon: Icons.notifications_active_rounded,
                     value: settings.showProgressNotification,
                     onChanged: (v) => ref.read(settingsProvider.notifier).setShowProgressNotification(v),
@@ -77,8 +76,8 @@ class SettingsScreen extends ConsumerWidget {
                   const SizedBox(height: 24),
                 ],
 
-                // ─────────────────── DISPLAY ─────────────────────────────────
-                _sectionHeader('DISPLAY'),
+                // ─────────────────── DISPLAY & RESUME ───────────────────────
+                _sectionHeader('BEHAVIOR & RESUME'),
                 _buildToggleItem(context, ext,
                   title: 'Keep Screen On',
                   subtitle: 'Prevent screen sleep during transfers',
@@ -86,12 +85,11 @@ class SettingsScreen extends ConsumerWidget {
                   value: settings.keepScreenOn,
                   onChanged: (v) => ref.read(settingsProvider.notifier).setKeepScreenOn(v),
                 ),
-                const SizedBox(height: 24),
+                const SizedBox(height: 8),
 
-                // Auto-resume
                 _buildToggleItem(context, ext,
                   title: 'Auto-Resume',
-                  subtitle: 'Pick up partial transfers automatically',
+                  subtitle: 'Pick up partial transfers automatically on reconnect',
                   icon: Icons.replay_rounded,
                   value: settings.autoResume,
                   onChanged: (v) => ref.read(settingsProvider.notifier).setAutoResume(v),
@@ -111,7 +109,7 @@ class SettingsScreen extends ConsumerWidget {
 
                 // ─────────────────── ABOUT ───────────────────────────────────
                 _sectionHeader('ABOUT'),
-                _settingItem(context, ext, title: 'Version', value: '1.2.0', icon: Icons.info_outline_rounded),
+                _settingItem(context, ext, title: 'Version', value: '1.2.0 (Production Build)', icon: Icons.info_outline_rounded),
                 const SizedBox(height: 8),
                 _settingItem(context, ext, title: 'Developer', value: 'FastShare Team', icon: Icons.code_rounded),
               ],
@@ -122,8 +120,6 @@ class SettingsScreen extends ConsumerWidget {
       ),
     );
   }
-
-  // ── Helpers ──────────────────────────────────────────────────────────────
 
   Widget _sectionHeader(String title) => Padding(
     padding: const EdgeInsets.only(left: 12, bottom: 12),
@@ -137,8 +133,6 @@ class SettingsScreen extends ConsumerWidget {
     if (path.length < 32) return path;
     return '...${path.substring(path.length - 29)}';
   }
-
-  // ── Theme selector ───────────────────────────────────────────────────────
 
   Widget _buildThemeSelector(BuildContext context, WidgetRef ref, AppThemeExtension ext) {
     final mode = ref.watch(themeProvider);
@@ -182,40 +176,37 @@ class SettingsScreen extends ConsumerWidget {
     );
   }
 
-  // ── Chunk size ────────────────────────────────────────────────────────────
-
   Widget _buildChunkSizeSelector(BuildContext context, WidgetRef ref, int current, AppThemeExtension ext) {
-    const options = [1, 4, 8];
+    const mbOptions = [1, 4, 8];
+    const labels = ['Reliable', 'Balanced', 'Fast'];
+    final selectedIdx = mbOptions.indexOf(current).clamp(0, 2);
     return _buildSegmentedRow(
       context: context,
       ext: ext,
-      icon: Icons.memory_rounded,
-      title: 'Chunk Size',
-      subtitle: 'Larger = faster on stable WiFi',
-      options: options.map((mb) => '${mb}MB').toList(),
-      selectedIndex: options.indexOf(current).clamp(0, 2),
-      onSelected: (i) => ref.read(settingsProvider.notifier).setChunkSizeMB(options[i]),
+      icon: Icons.speed_rounded,
+      title: 'Transfer Mode',
+      subtitle: 'Reliable (1 MB) • Balanced (4 MB) • Fast (8 MB)',
+      options: labels,
+      selectedIndex: selectedIdx,
+      onSelected: (i) => ref.read(settingsProvider.notifier).setChunkSizeMB(mbOptions[i]),
     );
   }
-
-  // ── Parallel streams ──────────────────────────────────────────────────────
 
   Widget _buildParallelStreamsSelector(BuildContext context, WidgetRef ref, int current, AppThemeExtension ext) {
-    const options = [1, 2, 3, 4, 6];
-    final selectedIndex = options.indexOf(current).clamp(0, options.length - 1);
+    const streamOptions = [1, 3, 6];
+    const labels = ['Low', 'Balanced', 'High'];
+    final selectedIdx = streamOptions.indexOf(current).clamp(0, 2);
     return _buildSegmentedRow(
       context: context,
       ext: ext,
-      icon: Icons.cable_rounded,
-      title: 'Parallel Streams',
-      subtitle: 'More streams = higher bandwidth use',
-      options: options.map((n) => '$n').toList(),
-      selectedIndex: selectedIndex,
-      onSelected: (i) => ref.read(settingsProvider.notifier).setParallelStreams(options[i]),
+      icon: Icons.alt_route_rounded,
+      title: 'Performance Level',
+      subtitle: 'Low (1 Stream) • Balanced (3 Streams) • High (6 Streams)',
+      options: labels,
+      selectedIndex: selectedIdx,
+      onSelected: (i) => ref.read(settingsProvider.notifier).setParallelStreams(streamOptions[i]),
     );
   }
-
-  // ── Generic segmented-button row ──────────────────────────────────────────
 
   Widget _buildSegmentedRow({
     required BuildContext context,
@@ -234,51 +225,60 @@ class SettingsScreen extends ConsumerWidget {
         borderRadius: BorderRadius.circular(20),
         boxShadow: ext.antiGravityShadow,
       ),
-      child: Row(children: [
-        Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(color: Theme.of(context).primaryColor.withValues(alpha: 0.1), shape: BoxShape.circle),
-          child: Icon(icon, color: Theme.of(context).primaryColor, size: 18),
-        ),
-        const SizedBox(width: 12),
-        Expanded(child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title, style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Theme.of(context).colorScheme.onSurface)),
-            Text(subtitle, style: TextStyle(color: ext.textMuted, fontSize: 11)),
-          ],
-        )),
-        const SizedBox(width: 8),
-        Wrap(
-          spacing: 5,
-          children: List.generate(options.length, (i) {
-            final isSelected = i == selectedIndex;
-            return AppAnimations.scaleOnTap(
-              onTap: () => onSelected(i),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-                decoration: BoxDecoration(
-                  color: isSelected ? Theme.of(context).primaryColor : Theme.of(context).primaryColor.withValues(alpha: 0.08),
-                  borderRadius: BorderRadius.circular(9),
-                ),
-                child: Text(
-                  options[i],
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    color: isSelected ? Colors.white : Theme.of(context).primaryColor,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(color: Theme.of(context).primaryColor.withValues(alpha: 0.1), shape: BoxShape.circle),
+              child: Icon(icon, color: Theme.of(context).primaryColor, size: 18),
+            ),
+            const SizedBox(width: 12),
+            Expanded(child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Theme.of(context).colorScheme.onSurface)),
+                Text(subtitle, style: TextStyle(color: ext.textMuted, fontSize: 11)),
+              ],
+            )),
+          ]),
+          const SizedBox(height: 12),
+          Row(
+            children: List.generate(options.length, (i) {
+              final isSelected = i == selectedIndex;
+              return Expanded(
+                child: Padding(
+                  padding: EdgeInsets.only(right: i < options.length - 1 ? 8 : 0),
+                  child: AppAnimations.scaleOnTap(
+                    onTap: () => onSelected(i),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      decoration: BoxDecoration(
+                        color: isSelected ? Theme.of(context).primaryColor : Theme.of(context).primaryColor.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Center(
+                        child: Text(
+                          options[i],
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: isSelected ? Colors.white : Theme.of(context).primaryColor,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            );
-          }),
-        ),
-      ]),
+              );
+            }),
+          ),
+        ],
+      ),
     );
   }
-
-  // ── Toggle item ───────────────────────────────────────────────────────────
 
   Widget _buildToggleItem(BuildContext context, AppThemeExtension ext, {
     required String title,
@@ -321,8 +321,6 @@ class SettingsScreen extends ConsumerWidget {
     );
   }
 
-  // ── Standard setting item ─────────────────────────────────────────────────
-
   Widget _settingItem(BuildContext context, AppThemeExtension ext, {
     required String title,
     required String value,
@@ -361,8 +359,6 @@ class SettingsScreen extends ConsumerWidget {
     );
   }
 
-  // ── Dialogs ───────────────────────────────────────────────────────────────
-
   void _showNameDialog(BuildContext context, WidgetRef ref, String current) {
     final controller = TextEditingController(text: current);
     showDialog(
@@ -400,8 +396,6 @@ class SettingsScreen extends ConsumerWidget {
       ),
     );
   }
-
-
 
   void _confirmClearHistory(BuildContext context, WidgetRef ref, AppThemeExtension ext) {
     showDialog(

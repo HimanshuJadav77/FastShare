@@ -2,15 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'package:wifi_ftp/core/utilities/crc32.dart';
 
-// ─── Commands sent from main → sender isolate ───
 class SenderCmd {
   static const String pause = 'PAUSE';
   static const String resume = 'RESUME';
   static const String cancel = 'CANCEL';
 }
 
-// ─── Config passed into the sender isolate ───
 class SenderIsolateArgs {
   final SendPort replyPort;
   final String peerIp;
@@ -21,10 +20,10 @@ class SenderIsolateArgs {
   final int fileSize;
   final int chunkSize;
   final int parallelStreams;
-  /// Chunk index to resume from (0 = fresh start, >0 = continue after disconnect)
   final int resumeFromChunk;
   final int batchIndex;
   final int batchTotal;
+  final String sessionToken;
 
   const SenderIsolateArgs({
     required this.replyPort,
@@ -39,13 +38,13 @@ class SenderIsolateArgs {
     this.resumeFromChunk = 0,
     this.batchIndex = 1,
     this.batchTotal = 1,
+    this.sessionToken = '',
   });
 }
 
-// ─── Telemetry messages sent back to main isolate ───
 class SenderTelemetry {
   final String fileId;
-  final int bytesDone; // absolute
+  final int bytesDone;
   final double speedBps;
   final bool isDone;
   final bool isError;
@@ -61,15 +60,11 @@ class SenderTelemetry {
   });
 }
 
-/// Pre-built header bytes for a chunk — avoids JSON encode + utf8 encode on
-/// every chunk in the hot loop.
-List<int> _buildChunkHeader(String fileId, int index, int size) {
-  // Compact JSON — no checksum (TCP provides CRC on every segment, LAN is reliable)
-  final json = '{"type":"CHUNK","id":"$fileId","index":$index,"size":$size}\n';
-  return json.codeUnits; // ASCII-safe, no need for utf8.encode
+List<int> _buildChunkHeader(String fileId, int index, int size, int crc32, String token) {
+  final json = '{"type":"CHUNK","id":"$fileId","index":$index,"size":$size,"crc32":$crc32,"token":"$token"}\n';
+  return json.codeUnits;
 }
 
-// ─── Top-level Isolate entry point ───
 @pragma('vm:entry-point')
 Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   final cmdPort = ReceivePort();
@@ -81,7 +76,11 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   cmdPort.listen((msg) {
     if (msg == SenderCmd.pause) isPaused = true;
     if (msg == SenderCmd.resume) isPaused = false;
-    if (msg == SenderCmd.cancel) isCancelled = true;
+    if (msg == SenderCmd.cancel) {
+      isCancelled = true;
+      cmdPort.close();
+      Isolate.current.kill(priority: Isolate.immediate);
+    }
   });
 
   int bytesDone = 0;
@@ -94,14 +93,13 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
     Isolate.current.kill(priority: Isolate.immediate);
   }
 
-  // ── 1. Handshake on primary socket ──
+  // ── 1. Handshake on primary socket (instant start, no pre-transfer file scan) ──
   Socket controlSocket;
   try {
     controlSocket = await Socket.connect(
       args.peerIp, args.dataPort,
-      timeout: const Duration(seconds: 10),
+      timeout: const Duration(seconds: 5),
     );
-    // TCP_NODELAY: disable Nagle's algorithm — send immediately, don't batch small packets
     controlSocket.setOption(SocketOption.tcpNoDelay, true);
     controlSocket.done.catchError((_) {});
   } catch (_) { sendError(); return; }
@@ -118,6 +116,7 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
         'chunks': totalChunks,
         'batch_index': args.batchIndex,
         'batch_total': args.batchTotal,
+        'token': args.sessionToken,
       })}\n',
     );
     await controlSocket.flush();
@@ -127,7 +126,6 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   }
 
   // ── 2. Wait for START_FROM ──
-  // Seed from local knowledge (resume after disconnect), then let receiver override with its authoritative value.
   int startIndex = args.resumeFromChunk;
   try {
     final completer = Completer<int>();
@@ -145,7 +143,7 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
         } catch (_) {}
       }
     });
-    startIndex = await completer.future.timeout(const Duration(seconds: 15));
+    startIndex = await completer.future.timeout(const Duration(seconds: 10));
     await sub.cancel();
   } catch (_) {
     sendError();
@@ -154,13 +152,12 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   }
 
   // ── 3. Open parallel data sockets ──
-  // TCP_NODELAY on all sockets — critical for throughput, prevents 40ms Nagle delays
   final sockets = <Socket>[controlSocket];
   for (int i = 1; i < args.parallelStreams; i++) {
     try {
       final s = await Socket.connect(
         args.peerIp, args.dataPort,
-        timeout: const Duration(seconds: 5),
+        timeout: const Duration(seconds: 3),
       );
       s.setOption(SocketOption.tcpNoDelay, true);
       s.done.catchError((_) {});
@@ -183,12 +180,9 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   bytesDone = startIndex * args.chunkSize;
   int socketIdx = 0;
 
-  // Flush IOSink every this many bytes — prevents unbounded buffering without
-  // adding per-chunk flush overhead.
-  const flushEveryBytes = 32 * 1024 * 1024; // 32 MB
+  const flushEveryBytes = 16 * 1024 * 1024; // Flush socket every 16 MB
   int bytesSinceFlush = 0;
 
-  // Sliding window for speed telemetry (epochMs, absoluteBytes)
   final window = <(int, int)>[];
   int lastTelemetryMs = 0;
 
@@ -198,21 +192,21 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
       continue;
     }
 
-    // ── Read chunk ──
     final remaining = args.fileSize - bytesDone;
     final currentSize = remaining < args.chunkSize ? remaining : args.chunkSize;
     final chunkData = await raf.read(currentSize);
 
-    // ── Write header + payload — NO SHA-256, NO per-chunk flush ──
-    // TCP CRC32 (hardware-accelerated on every NIC) guarantees bit-level integrity on LAN.
+    // Compute hardware CRC32 checksum for chunk payload in real time
+    final crc32Value = Crc32.compute(chunkData);
+
     final socket = sockets[socketIdx % sockets.length];
     try {
-      socket.add(_buildChunkHeader(args.fileId, chunkIndex, chunkData.length));
+      socket.add(_buildChunkHeader(args.fileId, chunkIndex, chunkData.length, crc32Value, args.sessionToken));
       socket.add(chunkData);
     } catch (_) {
       sockets.remove(socket);
       if (sockets.isEmpty) { sendError(); break; }
-      continue; // retry this chunk on next socket
+      continue;
     }
 
     bytesDone += chunkData.length;
@@ -220,16 +214,13 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
     chunkIndex++;
     socketIdx++;
 
-    // Flush once every 32 MB to prevent IOSink buffer from growing unbounded.
-    // Do NOT flush every chunk — that adds ~1ms OS syscall overhead per MB.
     if (bytesSinceFlush >= flushEveryBytes) {
       try { await socket.flush(); } catch (_) {}
       bytesSinceFlush = 0;
     }
 
-    // ── Telemetry (at most every 500ms, very cheap) ──
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (nowMs - lastTelemetryMs >= 500) {
+    if (nowMs - lastTelemetryMs >= 300) {
       window.add((nowMs, bytesDone));
       final cutoff = nowMs - 2000;
       while (window.isNotEmpty && window.first.$1 < cutoff) {
@@ -248,7 +239,6 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
     }
   }
 
-  // Final flush to drain any remaining IOSink buffer
   for (final s in sockets) {
     try { await s.flush(); } catch (_) {}
     try { await s.close(); } catch (_) {}

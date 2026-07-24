@@ -4,11 +4,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:uuid/uuid.dart';
 import 'package:wifi_ftp/core/networking/app_connection.dart' as app;
 import 'package:wifi_ftp/core/transfer/transfer_queue.dart';
 import 'package:wifi_ftp/core/transfer/file_transfer_service.dart';
 import 'package:wifi_ftp/core/transfer/transfer_telemetry.dart';
+import 'package:wifi_ftp/core/networking/dialog_manager.dart';
 import 'package:wifi_ftp/core/providers.dart';
 import 'package:wifi_ftp/ui/widgets/storage_browser.dart';
 import 'package:wifi_ftp/ui/widgets/fs_app_bar.dart';
@@ -26,12 +28,44 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
   late final app.AppConnection _conn;
   late final FileTransferService _ft;
   bool _isPicking = false;
+  bool _isDraggingOver = false;
 
   @override
   void initState() {
     super.initState();
     _conn = ref.read(appConnectionProvider);
     _ft = FileTransferService();
+  }
+
+  void _enqueueFilePaths(List<String> paths) {
+    if (paths.isEmpty || !_conn.isConnected) return;
+    final peerIp = _conn.connectedDevice?.ip;
+    if (peerIp == null) return;
+
+    _conn.setTransferring();
+    final newItems = <TransferItem>[];
+    final pathsList = paths.toList();
+    for (int i = 0; i < pathsList.length; i++) {
+      final p = pathsList[i];
+      final f = File(p);
+      if (!f.existsSync()) continue;
+      newItems.add(TransferItem(
+        id: const Uuid().v4(),
+        fileName: p.split(Platform.pathSeparator).last,
+        fileSize: f.lengthSync(),
+        direction: TransferDirection.sending,
+        status: TransferItemStatus.waiting,
+        localFile: f,
+        batchIndex: i + 1,
+        batchTotal: pathsList.length,
+      ));
+    }
+    if (newItems.isNotEmpty) {
+      ref.read(transferQueueProvider.notifier).addItems(newItems);
+      _ft.setPeerIp(peerIp);
+      _conn.sendSessionFiles(newItems);
+      _ft.processQueue();
+    }
   }
 
   Future<void> _pickFiles() async {
@@ -50,34 +84,7 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
         final result = await FilePicker.platform.pickFiles(allowMultiple: true);
         if (result != null) paths = result.paths.whereType<String>().toList();
       }
-      if (paths == null || paths.isEmpty || !_conn.isConnected) return;
-      final peerIp = _conn.connectedDevice?.ip;
-      if (peerIp == null) return;
-
-      _conn.setTransferring();
-      final newItems = <TransferItem>[];
-      final pathsList = paths.toList();
-      for (int i = 0; i < pathsList.length; i++) {
-        final p = pathsList[i];
-        final f = File(p);
-        if (!f.existsSync()) continue;
-        newItems.add(TransferItem(
-          id: const Uuid().v4(),
-          fileName: p.split(Platform.pathSeparator).last,
-          fileSize: f.lengthSync(),
-          direction: TransferDirection.sending,
-          status: TransferItemStatus.waiting,
-          localFile: f,
-          batchIndex: i + 1,
-          batchTotal: pathsList.length,
-        ));
-      }
-      if (newItems.isNotEmpty) {
-        ref.read(transferQueueProvider.notifier).addItems(newItems);
-        _ft.setPeerIp(peerIp);
-        _conn.sendSessionFiles(newItems);
-        _ft.processQueue();
-      }
+      if (paths != null) _enqueueFilePaths(paths);
     } finally {
       if (mounted) setState(() => _isPicking = false);
     }
@@ -87,27 +94,24 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
   Widget build(BuildContext context) {
     final conn = ref.watch(appConnectionProvider);
     final ext = context.appColors;
-    // Watch the queue state — this correctly triggers rebuilds when items change.
     final queueState = ref.watch(transferQueueProvider);
     final currentFilter = ref.watch(transferFilterProvider);
 
-    // Apply filtering (Exhaustive switch)
-    final filteredItems = switch (currentFilter) {
-      TransferFilter.all => queueState,
-      TransferFilter.pending => queueState.where((i) => i.status == TransferItemStatus.waiting || i.status == TransferItemStatus.transferring || i.status == TransferItemStatus.paused).toList(),
-      TransferFilter.completed => queueState.where((i) => i.status == TransferItemStatus.completed).toList(),
-      TransferFilter.cancelled => queueState.where((i) => i.status == TransferItemStatus.failed || i.isCancelled).toList(),
-    };
+    final activeQueue = queueState
+        .where((i) =>
+            i.status == TransferItemStatus.transferring ||
+            i.status == TransferItemStatus.waiting ||
+            i.status == TransferItemStatus.paused ||
+            i.status == TransferItemStatus.failed)
+        .toList();
 
-    // Compute sorted order: Active > Pending > Failed > Completed
-    final allItems = [
-      ...filteredItems.where((i) => i.status == TransferItemStatus.transferring),
-      ...filteredItems.where((i) => i.status == TransferItemStatus.waiting || i.status == TransferItemStatus.paused),
-      ...filteredItems.where((i) => i.status == TransferItemStatus.failed),
-      ...filteredItems.where((i) => i.status == TransferItemStatus.completed),
-    ];
+    final completedQueue = queueState
+        .where((i) => i.status == TransferItemStatus.completed)
+        .toList();
 
-    return Scaffold(
+    final recentCompleted = completedQueue.reversed.take(5).toList();
+
+    Widget content = Scaffold(
       extendBodyBehindAppBar: true,
       body: Stack(
         children: [
@@ -127,20 +131,14 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
                       _FilterChips(ext: ext),
                       const SizedBox(height: 12),
                       Expanded(
-                        child: allItems.isEmpty
-                            ? _buildEmptyState(ext)
-                            : ListView.separated(
-                                padding: const EdgeInsets.only(bottom: 120),
-                                itemCount: allItems.length,
-                                separatorBuilder: (_, __) => const SizedBox(height: 16),
-                                itemBuilder: (_, i) => _TransferCard(
-                                  item: allItems[i], ext: ext, index: i,
-                                  onPause: () => _pauseOrResume(allItems[i]),
-                                  onCancel: () => _cancel(allItems[i]),
-                                  onResume: () => _resume(allItems[i]),
-                                  onRetry: () => _retry(allItems[i]),
-                                ),
-                              ),
+                        child: _buildTransferList(
+                          context,
+                          ext,
+                          currentFilter,
+                          activeQueue,
+                          completedQueue,
+                          recentCompleted,
+                        ),
                       ),
                     ],
                   ),
@@ -149,7 +147,6 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
             }),
           ),
 
-          // ─── Send Files FAB ───
           if (conn.isConnected)
             Positioned(
               bottom: 30, left: 24, right: 24,
@@ -176,7 +173,6 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
               ),
             ),
 
-          // ─── Floating pill header ───
           FsAppBar(
             title: 'Transfer',
             subtitle: conn.isConnected ? 'Connected to ${conn.connectedDevice?.deviceName}' : 'Disconnected',
@@ -193,8 +189,138 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
                   )
                 : null,
           ),
+
+          if (_isDraggingOver)
+            Positioned.fill(
+              child: Container(
+                color: Theme.of(context).primaryColor.withValues(alpha: 0.85),
+                child: const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.file_download_rounded, size: 80, color: Colors.white),
+                      SizedBox(height: 16),
+                      Text('Drop files here to send', style: TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
+    );
+
+    if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+      return DropTarget(
+        onDragEntered: (_) => setState(() => _isDraggingOver = true),
+        onDragExited: (_) => setState(() => _isDraggingOver = false),
+        onDragDone: (details) {
+          setState(() => _isDraggingOver = false);
+          final paths = details.files.map((f) => f.path).toList();
+          _enqueueFilePaths(paths);
+        },
+        child: content,
+      );
+    }
+
+    return content;
+  }
+
+  Widget _buildTransferList(
+    BuildContext context,
+    AppThemeExtension ext,
+    TransferFilter filter,
+    List<TransferItem> activeQueue,
+    List<TransferItem> completedQueue,
+    List<TransferItem> recentCompleted,
+  ) {
+    if (filter == TransferFilter.pending) {
+      if (activeQueue.isEmpty) return _buildEmptyState(ext, 'No Pending Transfers');
+      return ListView.separated(
+        padding: const EdgeInsets.only(bottom: 120),
+        itemCount: activeQueue.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 12),
+        itemBuilder: (_, i) => _buildCard(activeQueue[i], ext, i),
+      );
+    }
+
+    if (filter == TransferFilter.completed) {
+      if (completedQueue.isEmpty) return _buildEmptyState(ext, 'No Completed Transfers');
+      return ListView.separated(
+        padding: const EdgeInsets.only(bottom: 120),
+        itemCount: completedQueue.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 12),
+        itemBuilder: (_, i) => _buildCard(completedQueue[i], ext, i),
+      );
+    }
+
+    if (filter == TransferFilter.cancelled) {
+      final cancelled = activeQueue.where((i) => i.status == TransferItemStatus.failed || i.isCancelled).toList();
+      if (cancelled.isEmpty) return _buildEmptyState(ext, 'No Cancelled Transfers');
+      return ListView.separated(
+        padding: const EdgeInsets.only(bottom: 120),
+        itemCount: cancelled.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 12),
+        itemBuilder: (_, i) => _buildCard(cancelled[i], ext, i),
+      );
+    }
+
+    // Default: TransferFilter.all (Sectioned Active Queue + Recent Completed)
+    if (activeQueue.isEmpty && completedQueue.isEmpty) {
+      return _buildEmptyState(ext, 'No Active Transfers');
+    }
+
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 120),
+      children: [
+        if (activeQueue.isNotEmpty) ...[
+          _sectionHeader('ACTIVE & PENDING QUEUE (${activeQueue.length})', ext),
+          const SizedBox(height: 8),
+          ...activeQueue.asMap().entries.map((e) => Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _buildCard(e.value, ext, e.key),
+              )),
+          const SizedBox(height: 12),
+        ],
+
+        if (recentCompleted.isNotEmpty) ...[
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              _sectionHeader('RECENT COMPLETED (${recentCompleted.length} of ${completedQueue.length})', ext),
+              TextButton(
+                onPressed: () => ref.read(transferQueueProvider.notifier).clearCompleted(),
+                child: Text('Clear', style: TextStyle(color: ext.textMuted, fontSize: 12, fontWeight: FontWeight.bold)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ...recentCompleted.asMap().entries.map((e) => Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _buildCard(e.value, ext, e.key),
+              )),
+        ],
+      ],
+    );
+  }
+
+  Widget _sectionHeader(String title, AppThemeExtension ext) => Padding(
+        padding: const EdgeInsets.only(left: 4),
+        child: Text(
+          title,
+          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: ext.textMuted, letterSpacing: 1.1),
+        ),
+      );
+
+  Widget _buildCard(TransferItem item, AppThemeExtension ext, int index) {
+    return _TransferCard(
+      item: item,
+      ext: ext,
+      index: index,
+      onPause: () => _pauseOrResume(item),
+      onCancel: () => _cancel(item),
+      onResume: () => _resume(item),
+      onRetry: () => _retry(item),
     );
   }
 
@@ -208,7 +334,6 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
         _conn.sendTransferControl('PAUSE_TRANSFER', item.id);
       }
     } else {
-      // Receiving side — update queue AND tell the sender device to stop sending
       final q = ref.read(transferQueueProvider.notifier);
       if (item.isPaused) {
         q.resumeItem(item.id);
@@ -221,8 +346,9 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
   }
 
   void _cancel(TransferItem item) {
-    showDialog(
+    DialogManager().showAppDialog(
       context: context,
+      tag: 'cancel_transfer',
       builder: (ctx) => AlertDialog(
         backgroundColor: Theme.of(ctx).scaffoldBackgroundColor,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
@@ -252,7 +378,6 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
   }
 
   void _resume(TransferItem item) {
-    // Queue for resume (preserves bytesTransferred), then process
     ref.read(transferQueueProvider.notifier).queueForResume(item.id);
     if (item.direction == TransferDirection.sending) {
       _ft.setPeerIp(_conn.connectedDevice!.ip);
@@ -261,33 +386,66 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
   }
 
   void _retry(TransferItem item) {
-    // Full retry from zero bytes
-    ref.read(transferQueueProvider.notifier).retryItem(item.id);
-    if (item.direction == TransferDirection.sending) {
-      _ft.setPeerIp(_conn.connectedDevice!.ip);
-      _ft.processQueue();
-    }
+    DialogManager().showAppDialog(
+      context: context,
+      tag: 'retry_transfer',
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Theme.of(ctx).scaffoldBackgroundColor,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Retry Transfer?', style: TextStyle(fontWeight: FontWeight.bold)),
+        content: Text('Are you sure you want to retry sending "${item.fileName}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('Cancel', style: TextStyle(color: context.appColors.textMuted)),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              if (item.direction == TransferDirection.sending) {
+                if (_conn.connectedDevice != null) {
+                  _ft.setPeerIp(_conn.connectedDevice!.ip);
+                }
+                _ft.forceRetrySender(item.id);
+              } else {
+                ref.read(transferQueueProvider.notifier).retryItem(item.id);
+              }
+            },
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Theme.of(context).primaryColor,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            child: const Text('Retry Now', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
   }
 
-  Widget _buildEmptyState(AppThemeExtension ext) => Center(
+  Widget _buildEmptyState(AppThemeExtension ext, [String? title]) => Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.auto_awesome_motion_rounded,
               size: 80, color: Theme.of(context).primaryColor.withValues(alpha: 0.15)),
           const SizedBox(height: 24),
-          Text('No Active Transfers',
+          Text(title ?? 'No Active Transfers',
               style: TextStyle(
                   fontSize: 18, fontWeight: FontWeight.w900,
                   color: Theme.of(context).colorScheme.onSurface)),
           const SizedBox(height: 8),
-          Text('Pick some files to get started',
+          Text(Platform.isWindows || Platform.isMacOS || Platform.isLinux
+              ? 'Drag & drop files here or click "Send Files"'
+              : 'Pick some files to get started',
               style: TextStyle(color: ext.textMuted)),
         ]),
       );
 
   void _confirmDisconnect() {
     final ext = context.appColors;
-    showDialog(
+    DialogManager().showAppDialog(
       context: context,
+      tag: 'end_session',
       builder: (ctx) => BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
         child: AlertDialog(
@@ -326,7 +484,6 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
   }
 }
 
-// ─── Summary header — rich breakdown of send/receive queues ───
 class _SummaryHeader extends ConsumerWidget {
   final AppThemeExtension ext;
   const _SummaryHeader({required this.ext});
@@ -340,6 +497,7 @@ class _SummaryHeader extends ConsumerWidget {
     final activeReceiving = notifier.activeReceivingCount;
     final waitingSending = q.where((i) => i.direction == TransferDirection.sending && i.status == TransferItemStatus.waiting).length;
     final waitingReceiving = q.where((i) => i.direction == TransferDirection.receiving && i.status == TransferItemStatus.waiting).length;
+    final conn = ref.watch(appConnectionProvider);
     final totalActive = activeSending + activeReceiving;
 
     return Container(
@@ -359,18 +517,44 @@ class _SummaryHeader extends ConsumerWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      totalActive > 0 ? 'Active Transfers' : 'Transfer Session',
-                      style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: Theme.of(context).colorScheme.onSurface),
+                      !conn.isConnected
+                          ? 'Disconnected'
+                          : (totalActive > 0 ? 'Active Transfers' : 'Transfer Session'),
+                      style: TextStyle(
+                        fontWeight: FontWeight.w900,
+                        fontSize: 18,
+                        color: !conn.isConnected
+                            ? ext.danger
+                            : Theme.of(context).colorScheme.onSurface,
+                      ),
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      q.isEmpty ? 'No transfers yet' : '${q.length} file${q.length != 1 ? 's' : ''} in session',
+                      !conn.isConnected
+                          ? 'Session ended. Reconnect devices to resume.'
+                          : (q.isEmpty ? 'No transfers yet' : '${q.length} file${q.length != 1 ? 's' : ''} in session'),
                       style: TextStyle(color: ext.textMuted, fontSize: 12, fontWeight: FontWeight.w500),
                     ),
                   ],
                 ),
               ),
-              if (totalActive > 0) _AggregateSpeedBadge(ext: ext),
+              if (conn.isConnected && totalActive > 0) _AggregateSpeedBadge(ext: ext),
+              if (!conn.isConnected)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: ext.danger.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.wifi_off_rounded, color: ext.danger, size: 14),
+                      const SizedBox(width: 4),
+                      Text('Offline', style: TextStyle(color: ext.danger, fontWeight: FontWeight.bold, fontSize: 12)),
+                    ],
+                  ),
+                ),
             ],
           ),
           if (q.isNotEmpty) ...[
@@ -448,7 +632,6 @@ class _FilterChips extends ConsumerWidget {
   }
 }
 
-/// Compact sending or receiving lane display
 class _QueueLane extends StatelessWidget {
   final IconData icon;
   final String label;
@@ -491,8 +674,6 @@ class _QueueLane extends StatelessWidget {
   }
 }
 
-/// Aggregates speed from all active TelemetryNotifiers.
-/// Uses a ticker to poll at 2fps — avoids listening to N notifiers individually.
 class _AggregateSpeedBadge extends StatefulWidget {
   final AppThemeExtension ext;
   const _AggregateSpeedBadge({required this.ext});
@@ -554,7 +735,6 @@ class _AggregateSpeedBadgeState extends State<_AggregateSpeedBadge>
   }
 }
 
-// ─── Individual transfer card ───
 class _TransferCard extends StatelessWidget {
   final TransferItem item;
   final AppThemeExtension ext;
@@ -585,170 +765,160 @@ class _TransferCard extends StatelessWidget {
       TransferItemStatus.failed => ext.danger,
     };
 
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0.0, end: 1.0),
-      duration: Duration(milliseconds: 300 + (index * 80)),
-      builder: (context, v, child) =>
-          Transform.translate(offset: Offset(0, 12 * (1 - v)), child: Opacity(opacity: v, child: child)),
-      child: Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
-          borderRadius: BorderRadius.circular(24),
-          boxShadow: ext.antiGravityShadow,
-        ),
-        child: Column(
-          children: [
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.1),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    isCompleted
-                        ? Icons.check_circle_rounded
-                        : item.isPaused
-                            ? Icons.pause_rounded
-                            : Icons.insert_drive_file_rounded,
-                    color: statusColor,
-                    size: 22,
-                  ),
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Theme.of(context).cardColor,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: ext.antiGravityShadow,
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: 0.1),
+                  shape: BoxShape.circle,
                 ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(item.fileName,
-                                style: TextStyle(
-                                    fontWeight: FontWeight.w900,
-                                    fontSize: 15,
-                                    letterSpacing: -0.3,
-                                    color: Theme.of(context).colorScheme.onSurface),
-                                overflow: TextOverflow.ellipsis),
-                          ),
-                          if (item.batchTotal > 1)
-                            Container(
-                              margin: const EdgeInsets.only(left: 8),
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: statusColor.withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                '${item.batchIndex} of ${item.batchTotal}',
-                                style: TextStyle(
-                                  color: statusColor,
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.bold,
-                                ),
+                child: Icon(
+                  isCompleted
+                      ? Icons.check_circle_rounded
+                      : item.isPaused
+                          ? Icons.pause_rounded
+                          : Icons.insert_drive_file_rounded,
+                  color: statusColor,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(item.fileName,
+                              style: TextStyle(
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 15,
+                                  letterSpacing: -0.3,
+                                  color: Theme.of(context).colorScheme.onSurface),
+                              overflow: TextOverflow.ellipsis),
+                        ),
+                        if (item.batchTotal > 1)
+                          Container(
+                            margin: const EdgeInsets.only(left: 8),
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: statusColor.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              '${item.batchIndex} of ${item.batchTotal}',
+                              style: TextStyle(
+                                color: statusColor,
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
                               ),
                             ),
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        item.canResume
-                            ? '${item.bytesTransferredFormatted} / ${item.fileSizeFormatted} • ${item.direction.name.toUpperCase()}'
-                            : (item.batchTotal > 1 
-                                ? '${item.batchIndex} of ${item.batchTotal} • ${item.fileSizeFormatted} • ${item.direction.name.toUpperCase()}'
-                                : '${item.fileSizeFormatted} • ${item.direction.name.toUpperCase()}'),
-                        style: TextStyle(
-                            color: item.canResume ? Theme.of(context).primaryColor.withValues(alpha: 0.7) : ext.textMuted,
-                            fontSize: 12, fontWeight: FontWeight.w600),
-                      ),
-                    ],
-                  ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      item.canResume
+                          ? '${item.bytesTransferredFormatted} / ${item.fileSizeFormatted} • ${item.direction.name.toUpperCase()}'
+                          : (item.batchTotal > 1 
+                              ? '${item.batchIndex} of ${item.batchTotal} • ${item.fileSizeFormatted} • ${item.direction.name.toUpperCase()}'
+                              : '${item.fileSizeFormatted} • ${item.direction.name.toUpperCase()}'),
+                      style: TextStyle(
+                          color: item.canResume ? Theme.of(context).primaryColor.withValues(alpha: 0.7) : ext.textMuted,
+                          fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                  ],
                 ),
-                if (isCompleted)
+              ),
+              if (isCompleted)
+                AppAnimations.scaleOnTap(
+                  onTap: () => item.localFile != null ? OpenFilex.open(item.localFile!.path) : null,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: ext.success.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text('Open',
+                        style: TextStyle(
+                            color: ext.success,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 12)),
+                  ),
+                )
+              else if (item.status == TransferItemStatus.failed)
+                Row(children: [
                   AppAnimations.scaleOnTap(
-                    onTap: () =>
-                        item.localFile != null ? OpenFilex.open(item.localFile!.path) : null,
+                    onTap: onRetry,
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                       decoration: BoxDecoration(
-                        color: ext.success.withValues(alpha: 0.1),
+                        color: Theme.of(context).primaryColor.withValues(alpha: 0.1),
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: Text('Open',
-                          style: TextStyle(
-                              color: ext.success,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12)),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.refresh_rounded, color: Theme.of(context).primaryColor, size: 14),
+                          const SizedBox(width: 4),
+                          Text('Retry', style: TextStyle(color: Theme.of(context).primaryColor, fontWeight: FontWeight.bold, fontSize: 12)),
+                        ],
+                      ),
                     ),
-                  )
-                else if (item.status == TransferItemStatus.failed)
-                  Row(children: [
+                  ),
+                  if (!item.isCancelled) ...[
+                    const SizedBox(width: 12),
                     AppAnimations.scaleOnTap(
-                      onTap: onRetry,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: Theme.of(context).primaryColor.withValues(alpha: 0.1),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.refresh_rounded, color: Theme.of(context).primaryColor, size: 14),
-                            const SizedBox(width: 4),
-                            Text('Retry', style: TextStyle(color: Theme.of(context).primaryColor, fontWeight: FontWeight.bold, fontSize: 12)),
-                          ],
-                        ),
-                      ),
+                      onTap: onCancel,
+                      child: Icon(Icons.close_rounded, color: ext.danger, size: 24),
                     ),
-                    if (!item.isCancelled) ...[
-                      const SizedBox(width: 12),
-                      AppAnimations.scaleOnTap(
-                        onTap: onCancel,
-                        child: Icon(Icons.close_rounded, color: ext.danger, size: 24),
-                      ),
-                    ],
-                  ])
-                else
-                  Row(children: [
+                  ],
+                ])
+              else
+                Row(children: [
+                  AppAnimations.scaleOnTap(
+                    onTap: onPause,
+                    child: Icon(
+                        item.isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
+                        color: ext.warning, size: 24),
+                  ),
+                  if (!item.isCancelled) ...[
+                    const SizedBox(width: 12),
                     AppAnimations.scaleOnTap(
-                      onTap: onPause,
-                      child: Icon(
-                          item.isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
-                          color: ext.warning, size: 24),
+                      onTap: onCancel,
+                      child: Icon(Icons.close_rounded, color: ext.danger, size: 24),
                     ),
-                    if (!item.isCancelled) ...[
-                      const SizedBox(width: 12),
-                      AppAnimations.scaleOnTap(
-                        onTap: onCancel,
-                        child: Icon(Icons.close_rounded, color: ext.danger, size: 24),
-                      ),
-                    ],
-                  ]),
-              ],
-            ),
-            // ── Progress bar — ONLY this subtree rebuilds on each telemetry tick ──
-            if (!isCompleted)
-              Padding(
-                padding: const EdgeInsets.only(top: 16),
-                child: _TelemetryProgressBar(
-                  itemId: item.id,
-                  isPaused: item.isPaused,
-                  color: statusColor,
-                  ext: ext,
-                ),
+                  ],
+                ]),
+            ],
+          ),
+          if (!isCompleted)
+            Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: _TelemetryProgressBar(
+                itemId: item.id,
+                isPaused: item.isPaused,
+                color: statusColor,
+                ext: ext,
               ),
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }
 }
 
-/// Subscribes to one [TelemetryNotifier] and rebuilds only the progress bar.
-/// The parent card widget never rebuilds on byte ticks.
 class _TelemetryProgressBar extends StatelessWidget {
   final String itemId;
   final bool isPaused;
@@ -798,14 +968,14 @@ class _TelemetryProgressBar extends StatelessWidget {
               ),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         ClipRRect(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(4),
           child: LinearProgressIndicator(
             value: progress,
-            minHeight: 8,
-            backgroundColor: ext.textMuted.withValues(alpha: 0.1),
+            backgroundColor: color.withValues(alpha: 0.15),
             valueColor: AlwaysStoppedAnimation<Color>(color),
+            minHeight: 6,
           ),
         ),
       ],

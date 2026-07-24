@@ -102,11 +102,11 @@ class SettingsNotifier extends Notifier<SettingsState> {
 
   @override
   SettingsState build() {
-    _loadSettings();
+    loadSettings();
     return SettingsState(deviceName: 'Device', downloadPath: '/Downloads/Fastshare');
   }
 
-  Future<void> _loadSettings() async {
+  Future<void> loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
     String? name      = prefs.getString(_nameKey);
     String? lastName  = prefs.getString(_lastDeviceNameKey);
@@ -251,14 +251,22 @@ class SettingsNotifier extends Notifier<SettingsState> {
   }
 
   Future<String> _getOSDeviceName() async {
-    final deviceInfo = DeviceInfoPlugin();
-    if (Platform.isAndroid) {
-      final androidInfo = await deviceInfo.androidInfo;
-      return androidInfo.model;
-    } else if (Platform.isWindows) {
-      final windowsInfo = await deviceInfo.windowsInfo;
-      return windowsInfo.computerName;
-    }
-    return 'Unknown Device';
+    try {
+      final deviceInfo = DeviceInfoPlugin();
+      if (Platform.isAndroid) {
+        final androidInfo = await deviceInfo.androidInfo;
+        return androidInfo.model;
+      } else if (Platform.isWindows) {
+        final windowsInfo = await deviceInfo.windowsInfo;
+        return windowsInfo.computerName;
+      } else if (Platform.isMacOS) {
+        final macInfo = await deviceInfo.macOsInfo;
+        return macInfo.computerName;
+      } else if (Platform.isLinux) {
+        final linuxInfo = await deviceInfo.linuxInfo;
+        return linuxInfo.name;
+      }
+    } catch (_) {}
+    return 'FastShare Device';
   }
 }

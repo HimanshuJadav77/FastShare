@@ -319,6 +319,11 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
     _saveQueue();
   }
 
+  void removeItem(String id) {
+    state = state.where((i) => i.id != id).toList();
+    _saveQueue();
+  }
+
   Future<void> _loadQueue() async {
     if (_loaded) return;
     try {

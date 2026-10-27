@@ -26,7 +26,7 @@ class HistoryScreen extends ConsumerWidget {
                     itemCount: history.length,
                     separatorBuilder: (_, __) => const SizedBox(height: 12),
                     itemBuilder: (context, index) =>
-                        _buildHistoryCard(context, history[index], ext, index),
+                        _buildHistoryCard(context, ref, history[index], ext, index),
                   ),
           ),
           FsAppBar(
@@ -45,7 +45,7 @@ class HistoryScreen extends ConsumerWidget {
     );
   }
 
-  Widget _buildHistoryCard(BuildContext context, dynamic record, AppThemeExtension ext, int index) {
+  Widget _buildHistoryCard(BuildContext context, WidgetRef ref, dynamic record, AppThemeExtension ext, int index) {
     final isSending = record.direction == 'sent';
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0.0, end: 1.0),
@@ -78,6 +78,18 @@ class HistoryScreen extends ConsumerWidget {
                 Text(record.fileSizeFormatted, style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Theme.of(context).colorScheme.onSurface)),
                 Text(_formatDate(record.timestamp), style: TextStyle(color: ext.textMuted, fontSize: 10, fontWeight: FontWeight.bold)),
               ],
+            ),
+            const SizedBox(width: 8),
+            AppAnimations.scaleOnTap(
+              onTap: () => ref.read(transferHistoryProvider.notifier).deleteRecord(record),
+              child: Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: ext.danger.withValues(alpha: 0.1),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(Icons.delete_outline_rounded, color: ext.danger, size: 16),
+              ),
             ),
           ],
         ),

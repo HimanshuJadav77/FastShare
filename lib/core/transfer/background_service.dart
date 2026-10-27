@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
@@ -19,6 +20,11 @@ class BackgroundService {
 
   static const int connectionNotifId = 777;
   static const int transferNotifId = 888;
+
+  // Notification batching
+  Timer? _batchTimer;
+  final Duration _batchInterval = const Duration(seconds: 1);
+  _TransferProgressBatch? _pendingBatch;
 
   Future<void> init() async {
     if (_isInitialized) return;
@@ -68,8 +74,9 @@ class BackgroundService {
             // App was closed or session ended — clear zombie notification & return to home
             await _notificationsPlugin.cancel(id: connectionNotifId);
             await FlutterForegroundTask.stopService();
-            if (ctx != null) {
-              Navigator.pushNamed(ctx, '/home');
+            final freshCtx = AppConnection.navigatorKey?.currentContext;
+            if (freshCtx != null && freshCtx.mounted) {
+              Navigator.pushNamed(freshCtx, '/home');
             }
           }
         }
@@ -138,7 +145,7 @@ class BackgroundService {
         notificationTitle: title,
         notificationText: '$shortName — $pct%',
       );
-      _showProgressNotification(
+      _scheduleProgressNotification(
         fileName: fileName,
         progress: initialProgress,
         maxProgress: initialMax,
@@ -156,23 +163,53 @@ class BackgroundService {
     required int totalFiles,
   }) async {
     if (!Platform.isAndroid) return;
-    final pct = totalBytes > 0 ? (bytesDone / totalBytes * 100).toStringAsFixed(1) : '0.0';
-    final shortName = _truncateName(fileName);
-    final title = 'FastShare — Transferring ($fileIndex of $totalFiles)';
-    
-    try {
-      await FlutterForegroundTask.updateService(
-        notificationTitle: title,
-        notificationText: '$shortName — $pct%',
-      );
-      _showProgressNotification(
-        fileName: fileName,
-        progress: bytesDone,
-        maxProgress: totalBytes,
-        fileIndex: fileIndex,
-        totalFiles: totalFiles,
-      );
-    } catch (_) {}
+    _scheduleProgressNotification(
+      fileName: fileName,
+      progress: bytesDone,
+      maxProgress: totalBytes,
+      fileIndex: fileIndex,
+      totalFiles: totalFiles,
+    );
+  }
+
+  void _scheduleProgressNotification({
+    required String fileName,
+    required int progress,
+    required int maxProgress,
+    required int fileIndex,
+    required int totalFiles,
+  }) {
+    if (!showProgressEnabled) return;
+
+    _pendingBatch = _TransferProgressBatch(
+      fileName: fileName,
+      progress: progress,
+      maxProgress: maxProgress,
+      fileIndex: fileIndex,
+      totalFiles: totalFiles,
+      timestamp: DateTime.now(),
+    );
+
+    // Start batch timer if not already running
+    _batchTimer ??= Timer.periodic(_batchInterval, (_) => _flushBatch());
+  }
+
+  void _flushBatch() {
+    if (_pendingBatch == null) {
+      _batchTimer?.cancel();
+      _batchTimer = null;
+      return;
+    }
+
+    final batch = _pendingBatch!;
+    _pendingBatch = null;
+    _showProgressNotification(
+      fileName: batch.fileName,
+      progress: batch.progress,
+      maxProgress: batch.maxProgress,
+      fileIndex: batch.fileIndex,
+      totalFiles: batch.totalFiles,
+    );
   }
 
   String _truncateName(String name) {
@@ -203,31 +240,33 @@ class BackgroundService {
       if (waiting.length > 3) expandedBody += '\n...and ${waiting.length - 3} more';
     }
 
-    _notificationsPlugin.show(
-      id: transferNotifId,
-      title: 'FastShare — Transferring ($fileIndex of $totalFiles)',
-      body: collapsedBody,
-      notificationDetails: NotificationDetails(
-        android: AndroidNotificationDetails(
-          'fastshare_transfer_channel',
-          'File Transfers',
-          channelDescription: 'Maintains background file transfers',
-          importance: Importance.low,
-          priority: Priority.low,
-          showProgress: true,
-          maxProgress: maxProgress > 0 ? maxProgress : 100,
-          progress: progress.clamp(0, maxProgress > 0 ? maxProgress : 100),
-          indeterminate: false,
-          ongoing: true,
-          onlyAlertOnce: true,
-          styleInformation: BigTextStyleInformation(
-            expandedBody,
-            contentTitle: 'FastShare — Transferring ($fileIndex of $totalFiles)',
-            summaryText: collapsedBody,
+    try {
+      _notificationsPlugin.show(
+        id: transferNotifId,
+        title: 'FastShare — Transferring ($fileIndex of $totalFiles)',
+        body: collapsedBody,
+        notificationDetails: NotificationDetails(
+          android: AndroidNotificationDetails(
+            'fastshare_transfer_channel',
+            'File Transfers',
+            channelDescription: 'Maintains background file transfers',
+            importance: Importance.low,
+            priority: Priority.low,
+            showProgress: true,
+            maxProgress: maxProgress > 0 ? maxProgress : 100,
+            progress: progress.clamp(0, maxProgress > 0 ? maxProgress : 100),
+            indeterminate: false,
+            ongoing: true,
+            onlyAlertOnce: true,
+            styleInformation: BigTextStyleInformation(
+              expandedBody,
+              contentTitle: 'FastShare — Transferring ($fileIndex of $totalFiles)',
+              summaryText: collapsedBody,
+            ),
           ),
         ),
-      ),
-    );
+      );
+    } catch (_) {}
   }
 
   String _formatBytes(int bytes) {
@@ -240,6 +279,9 @@ class BackgroundService {
   Future<void> stopBackgroundTransfer() async {
     if (!Platform.isAndroid) return;
     try {
+      _batchTimer?.cancel();
+      _batchTimer = null;
+      _pendingBatch = null;
       await FlutterForegroundTask.stopService();
       await _notificationsPlugin.cancel(id: transferNotifId);
     } catch (_) {}
@@ -313,4 +355,22 @@ class BackgroundService {
       );
     } catch (_) {}
   }
+}
+
+class _TransferProgressBatch {
+  final String fileName;
+  final int progress;
+  final int maxProgress;
+  final int fileIndex;
+  final int totalFiles;
+  final DateTime timestamp;
+
+  _TransferProgressBatch({
+    required this.fileName,
+    required this.progress,
+    required this.maxProgress,
+    required this.fileIndex,
+    required this.totalFiles,
+    required this.timestamp,
+  });
 }

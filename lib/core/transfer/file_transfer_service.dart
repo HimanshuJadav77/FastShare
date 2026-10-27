@@ -10,6 +10,8 @@ import 'package:wifi_ftp/core/transfer/transfer_telemetry.dart';
 import 'package:wifi_ftp/core/transfer/isolate_sender.dart';
 import 'package:wifi_ftp/core/transfer/isolate_receiver.dart';
 import 'package:wifi_ftp/core/transfer/background_service.dart';
+import 'package:wifi_ftp/core/transfer/protocol_constants.dart';
+import 'package:wifi_ftp/core/transfer/adaptive_config.dart';
 import 'package:wifi_ftp/core/networking/dialog_manager.dart';
 import 'package:wifi_ftp/core/utilities/fast_logger.dart';
 import 'package:wifi_ftp/core/providers.dart';
@@ -21,11 +23,55 @@ class FileTransferService {
   factory FileTransferService() => _instance;
   FileTransferService._internal();
 
-  int dataPort = 45557;
-  int parallelStreams = 3;
-  int chunkSize = 4 * 1024 * 1024; // 4 MB
-  bool autoResume = true;
   String sessionToken = '';
+
+  int get dataPort => ProtocolConstants.dataPort;
+  
+  AdaptiveTransferConfig? _adaptiveConfig;
+  
+  int get parallelStreams {
+    final config = _getAdaptiveConfig();
+    return config.parallelStreams;
+  }
+  
+  int get chunkSize {
+    final config = _getAdaptiveConfig();
+    return config.chunkSize;
+  }
+  
+  int get flushInterval {
+    final config = _getAdaptiveConfig();
+    return config.flushInterval;
+  }
+  
+  int get receiverHighWaterMark {
+    final config = _getAdaptiveConfig();
+    return config.receiverHighWaterMark;
+  }
+  
+  int get receiverLowWaterMark {
+    final config = _getAdaptiveConfig();
+    return config.receiverLowWaterMark;
+  }
+
+  AdaptiveTransferConfig _getAdaptiveConfig() {
+    if (_adaptiveConfig != null) return _adaptiveConfig!;
+    _adaptiveConfig = AdaptiveTransferConfig.defaults(isAndroid: Platform.isAndroid);
+    return _adaptiveConfig!;
+  }
+
+  Future<void> initializeAdaptiveConfig() async {
+    final linkSpeed = await WifiLinkSpeed.getLinkSpeedMbps();
+    if (linkSpeed != null && linkSpeed > 0) {
+      _adaptiveConfig = AdaptiveTransferConfig.forLinkSpeed(
+        linkSpeed, 
+        isAndroid: Platform.isAndroid,
+      );
+      FastLogger.info('Adaptive config initialized: linkSpeed=${linkSpeed}Mbps, chunkSize=${_adaptiveConfig!.chunkSize ~/ (1024*1024)}MB, streams=${_adaptiveConfig!.parallelStreams}', category: 'ADAPTIVE');
+    }
+  }
+
+  bool get autoResume => true;
 
   TransferQueueNotifier get _queue => appProviderContainer.read(transferQueueProvider.notifier);
   TransferHistoryNotifier get _history => appProviderContainer.read(transferHistoryProvider.notifier);
@@ -54,7 +100,7 @@ class FileTransferService {
       dir = Directory(customDownloadPath!);
     } else {
       if (Platform.isAndroid) {
-        final d = Directory('/storage/emulated/0/download');
+        final d = Directory('/storage/emulated/0/Download');
         try { if (!d.existsSync()) d.createSync(recursive: true); } catch (_) {}
         dir = d;
       } else {
@@ -162,7 +208,7 @@ class FileTransferService {
       Future(() async {
         final Directory dir;
         if (Platform.isAndroid) {
-          final d = Directory('/storage/emulated/0/download');
+          final d = Directory('/storage/emulated/0/Download');
           try { if (!d.existsSync()) d.createSync(recursive: true); } catch (_) {}
           dir = d;
         } else {
@@ -251,6 +297,7 @@ class FileTransferService {
       fileSize: fileSize,
       chunkSize: chunkSize,
       parallelStreams: parallelStreams,
+      flushInterval: flushInterval,
       resumeFromChunk: resumeFromChunk,
       batchIndex: item.batchIndex,
       batchTotal: item.batchTotal,

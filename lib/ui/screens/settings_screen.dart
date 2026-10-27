@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
@@ -23,7 +22,6 @@ class SettingsScreen extends ConsumerWidget {
             child: ListView(
               padding: EdgeInsets.fromLTRB(20, FsAppBar.bodyTopPadding(context), 20, 40),
               children: [
-                // ─────────────────── DEVICE ──────────────────────────────────
                 _sectionHeader('DEVICE'),
                 _settingItem(context, ext,
                   title: 'Display Name',
@@ -33,15 +31,11 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 const SizedBox(height: 24),
 
-                // ─────────────────── APPEARANCE ──────────────────────────────
                 _sectionHeader('APPEARANCE'),
                 _buildThemeSelector(context, ref, ext),
                 const SizedBox(height: 24),
 
-                // ─────────────────── TRANSFER ────────────────────────────────
-                _sectionHeader('TRANSFER CONFIGURATION'),
-
-                // Save location
+                _sectionHeader('STORAGE'),
                 _settingItem(context, ext,
                   title: 'Save Location',
                   value: _truncatePath(settings.downloadPath),
@@ -53,50 +47,8 @@ class SettingsScreen extends ConsumerWidget {
                     }
                   },
                 ),
-                const SizedBox(height: 8),
-
-                // Transfer Mode preset
-                _buildChunkSizeSelector(context, ref, settings.chunkSizeMB, ext),
-                const SizedBox(height: 8),
-
-                // Performance mode
-                _buildParallelStreamsSelector(context, ref, settings.parallelStreams, ext),
                 const SizedBox(height: 24),
 
-                // ─────────────────── NOTIFICATIONS ───────────────────────────
-                if (Platform.isAndroid) ...[
-                  _sectionHeader('NOTIFICATIONS'),
-                  _buildToggleItem(context, ext,
-                    title: 'Progress Notification',
-                    subtitle: 'Show live transfer progress & actions in status bar',
-                    icon: Icons.notifications_active_rounded,
-                    value: settings.showProgressNotification,
-                    onChanged: (v) => ref.read(settingsProvider.notifier).setShowProgressNotification(v),
-                  ),
-                  const SizedBox(height: 24),
-                ],
-
-                // ─────────────────── DISPLAY & RESUME ───────────────────────
-                _sectionHeader('BEHAVIOR & RESUME'),
-                _buildToggleItem(context, ext,
-                  title: 'Keep Screen On',
-                  subtitle: 'Prevent screen sleep during transfers',
-                  icon: Icons.screen_lock_portrait_rounded,
-                  value: settings.keepScreenOn,
-                  onChanged: (v) => ref.read(settingsProvider.notifier).setKeepScreenOn(v),
-                ),
-                const SizedBox(height: 8),
-
-                _buildToggleItem(context, ext,
-                  title: 'Auto-Resume',
-                  subtitle: 'Pick up partial transfers automatically on reconnect',
-                  icon: Icons.replay_rounded,
-                  value: settings.autoResume,
-                  onChanged: (v) => ref.read(settingsProvider.notifier).setAutoResume(v),
-                ),
-                const SizedBox(height: 24),
-
-                // ─────────────────── DATA ────────────────────────────────────
                 _sectionHeader('DATA'),
                 _settingItem(context, ext,
                   title: 'Clear Transfer History',
@@ -107,9 +59,8 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 const SizedBox(height: 24),
 
-                // ─────────────────── ABOUT ───────────────────────────────────
                 _sectionHeader('ABOUT'),
-                _settingItem(context, ext, title: 'Version', value: '1.2.0 (Production Build)', icon: Icons.info_outline_rounded),
+                _settingItem(context, ext, title: 'Version', value: '1.2.0', icon: Icons.info_outline_rounded),
                 const SizedBox(height: 8),
                 _settingItem(context, ext, title: 'Developer', value: 'FastShare Team', icon: Icons.code_rounded),
               ],
@@ -173,151 +124,6 @@ class SettingsScreen extends ConsumerWidget {
           if (isSelected) Icon(Icons.check_circle_rounded, color: Theme.of(context).primaryColor, size: 20),
         ]),
       ),
-    );
-  }
-
-  Widget _buildChunkSizeSelector(BuildContext context, WidgetRef ref, int current, AppThemeExtension ext) {
-    const mbOptions = [1, 4, 8];
-    const labels = ['Reliable', 'Balanced', 'Fast'];
-    final selectedIdx = mbOptions.indexOf(current).clamp(0, 2);
-    return _buildSegmentedRow(
-      context: context,
-      ext: ext,
-      icon: Icons.speed_rounded,
-      title: 'Transfer Mode',
-      subtitle: 'Reliable (1 MB) • Balanced (4 MB) • Fast (8 MB)',
-      options: labels,
-      selectedIndex: selectedIdx,
-      onSelected: (i) => ref.read(settingsProvider.notifier).setChunkSizeMB(mbOptions[i]),
-    );
-  }
-
-  Widget _buildParallelStreamsSelector(BuildContext context, WidgetRef ref, int current, AppThemeExtension ext) {
-    const streamOptions = [1, 3, 6];
-    const labels = ['Low', 'Balanced', 'High'];
-    final selectedIdx = streamOptions.indexOf(current).clamp(0, 2);
-    return _buildSegmentedRow(
-      context: context,
-      ext: ext,
-      icon: Icons.alt_route_rounded,
-      title: 'Performance Level',
-      subtitle: 'Low (1 Stream) • Balanced (3 Streams) • High (6 Streams)',
-      options: labels,
-      selectedIndex: selectedIdx,
-      onSelected: (i) => ref.read(settingsProvider.notifier).setParallelStreams(streamOptions[i]),
-    );
-  }
-
-  Widget _buildSegmentedRow({
-    required BuildContext context,
-    required AppThemeExtension ext,
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required List<String> options,
-    required int selectedIndex,
-    required void Function(int) onSelected,
-  }) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Theme.of(context).cardColor,
-        borderRadius: BorderRadius.circular(20),
-        boxShadow: ext.antiGravityShadow,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(children: [
-            Container(
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(color: Theme.of(context).primaryColor.withValues(alpha: 0.1), shape: BoxShape.circle),
-              child: Icon(icon, color: Theme.of(context).primaryColor, size: 18),
-            ),
-            const SizedBox(width: 12),
-            Expanded(child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Theme.of(context).colorScheme.onSurface)),
-                Text(subtitle, style: TextStyle(color: ext.textMuted, fontSize: 11)),
-              ],
-            )),
-          ]),
-          const SizedBox(height: 12),
-          Row(
-            children: List.generate(options.length, (i) {
-              final isSelected = i == selectedIndex;
-              return Expanded(
-                child: Padding(
-                  padding: EdgeInsets.only(right: i < options.length - 1 ? 8 : 0),
-                  child: AppAnimations.scaleOnTap(
-                    onTap: () => onSelected(i),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 180),
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      decoration: BoxDecoration(
-                        color: isSelected ? Theme.of(context).primaryColor : Theme.of(context).primaryColor.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Center(
-                        child: Text(
-                          options[i],
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: isSelected ? Colors.white : Theme.of(context).primaryColor,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            }),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildToggleItem(BuildContext context, AppThemeExtension ext, {
-    required String title,
-    required String subtitle,
-    required IconData icon,
-    required bool value,
-    required void Function(bool) onChanged,
-    Color? iconColor,
-  }) {
-    final color = iconColor ?? Theme.of(context).primaryColor;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 2),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      decoration: BoxDecoration(
-        color: Theme.of(context).cardColor,
-        borderRadius: BorderRadius.circular(20),
-        boxShadow: ext.antiGravityShadow,
-      ),
-      child: Row(children: [
-        Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(color: color.withValues(alpha: 0.1), shape: BoxShape.circle),
-          child: Icon(icon, color: color, size: 18),
-        ),
-        const SizedBox(width: 16),
-        Expanded(child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title, style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Theme.of(context).colorScheme.onSurface)),
-            Text(subtitle, style: TextStyle(color: ext.textMuted, fontSize: 11, fontWeight: FontWeight.w500)),
-          ],
-        )),
-        Switch.adaptive(
-          value: value,
-          activeTrackColor: Theme.of(context).primaryColor.withValues(alpha: 0.5),
-          activeThumbColor: Theme.of(context).primaryColor,
-          onChanged: onChanged,
-        ),
-      ]),
     );
   }
 

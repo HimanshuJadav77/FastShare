@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:wifi_ftp/core/utilities/fast_logger.dart';
+import 'package:wifi_ftp/core/security/input_validator.dart';
 
 class TcpServer {
   ServerSocket? _serverSocket;
@@ -64,8 +65,15 @@ class TcpServer {
                   final line = lines[i].trim();
                   if (line.isEmpty) continue;
                   
+                  // Validate and sanitize input
+                  final validated = InputValidator.validateControlMessage(line);
+                  if (validated == null) {
+                    FastLogger.warning('Rejected invalid TCP message', category: 'TCP-SERVER');
+                    continue;
+                  }
+                  
                   try {
-                    final json = jsonDecode(line) as Map<String, dynamic>;
+                    final json = validated;
                     FastLogger.debug('Signal: ${json['type']}', category: 'TCP-SERVER');
                     
                     if (json['type'] == 'HELLO_PC') {
@@ -91,7 +99,7 @@ class TcpServer {
                     
                     if (!_messageController.isClosed) _messageController.add(json);
                   } catch (e) {
-                    FastLogger.warning('JSON Decode Error: $e', category: 'TCP-SERVER');
+                    FastLogger.warning('JSON Processing Error: $e', category: 'TCP-SERVER');
                   }
                 }
                 

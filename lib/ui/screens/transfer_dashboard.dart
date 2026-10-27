@@ -3,7 +3,6 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:uuid/uuid.dart';
 import 'package:wifi_ftp/core/networking/app_connection.dart' as app;
@@ -12,7 +11,7 @@ import 'package:wifi_ftp/core/transfer/file_transfer_service.dart';
 import 'package:wifi_ftp/core/transfer/transfer_telemetry.dart';
 import 'package:wifi_ftp/core/networking/dialog_manager.dart';
 import 'package:wifi_ftp/core/providers.dart';
-import 'package:wifi_ftp/ui/widgets/storage_browser.dart';
+import 'package:wifi_ftp/ui/adaptive/adaptive_file_picker.dart';
 import 'package:wifi_ftp/ui/widgets/fs_app_bar.dart';
 import 'package:wifi_ftp/ui/theme/app_theme.dart';
 import 'package:wifi_ftp/ui/theme/app_animations.dart';
@@ -72,18 +71,7 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
     if (_isPicking) return;
     _isPicking = true;
     try {
-      List<String>? paths;
-      if (Platform.isAndroid) {
-        paths = await showModalBottomSheet<List<String>>(
-          context: context,
-          isScrollControlled: true,
-          backgroundColor: Colors.transparent,
-          builder: (_) => const StorageBrowser(),
-        );
-      } else {
-        final result = await FilePicker.platform.pickFiles(allowMultiple: true);
-        if (result != null) paths = result.paths.whereType<String>().toList();
-      }
+      final paths = await AdaptiveFilePicker.pickFiles(context);
       if (paths != null) _enqueueFilePaths(paths);
     } finally {
       if (mounted) setState(() => _isPicking = false);
@@ -117,11 +105,106 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
         children: [
           Positioned.fill(
             child: LayoutBuilder(builder: (context, constraints) {
+              final isDesktopWide = constraints.maxWidth > 750;
+              if (isDesktopWide) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Desktop Sidebar / Left Control Panel
+                      SizedBox(
+                        width: 320,
+                        child: Column(
+                          children: [
+                            SizedBox(height: FsAppBar.bodyTopPadding(context)),
+                            _SummaryHeader(ext: ext),
+                            const SizedBox(height: 20),
+                            Container(
+                              padding: const EdgeInsets.all(20),
+                              decoration: BoxDecoration(
+                                color: Theme.of(context).cardColor,
+                                borderRadius: BorderRadius.circular(24),
+                                boxShadow: ext.antiGravityShadow,
+                                border: Border.all(
+                                  color: Theme.of(context).primaryColor.withValues(alpha: 0.15),
+                                  width: 1.5,
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Icon(Icons.desktop_windows_rounded, color: Theme.of(context).primaryColor, size: 20),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        'Desktop Transfer Center',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 14,
+                                          color: Theme.of(context).colorScheme.onSurface,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    '• Drag & drop files anywhere onto this window\n'
+                                    '• High-speed local network transfer\n'
+                                    '• Single stream mode prevents Wi-Fi overload',
+                                    style: TextStyle(color: ext.textMuted, fontSize: 12, height: 1.6),
+                                  ),
+                                  const SizedBox(height: 16),
+                                  if (conn.isConnected)
+                                    SizedBox(
+                                      width: double.infinity,
+                                      child: ElevatedButton.icon(
+                                        onPressed: _pickFiles,
+                                        icon: const Icon(Icons.add_rounded, size: 20),
+                                        label: const Text('Add Files to Queue'),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: Theme.of(context).primaryColor,
+                                          foregroundColor: Colors.white,
+                                          padding: const EdgeInsets.symmetric(vertical: 14),
+                                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 24),
+                      // Right Main Content Panel (Filter & Transfer List)
+                      Expanded(
+                        child: Column(
+                          children: [
+                            SizedBox(height: FsAppBar.bodyTopPadding(context)),
+                            _FilterChips(ext: ext),
+                            const SizedBox(height: 12),
+                            Expanded(
+                              child: _buildTransferList(
+                                context,
+                                ext,
+                                currentFilter,
+                                activeQueue,
+                                completedQueue,
+                                recentCompleted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }
               return Center(
                 child: Container(
-                  constraints: BoxConstraints(
-                    maxWidth: constraints.maxWidth > 800 ? 800 : double.infinity,
-                  ),
+                  constraints: const BoxConstraints(maxWidth: 800),
                   padding: const EdgeInsets.symmetric(horizontal: 20),
                   child: Column(
                     children: [
@@ -321,6 +404,7 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
       onCancel: () => _cancel(item),
       onResume: () => _resume(item),
       onRetry: () => _retry(item),
+      onRemove: () => _remove(item),
     );
   }
 
@@ -418,6 +502,32 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard> {
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
             ),
             child: const Text('Retry Now', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _remove(TransferItem item) {
+    DialogManager().showAppDialog(
+      context: context,
+      tag: 'remove_transfer',
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Theme.of(ctx).scaffoldBackgroundColor,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Remove from List?', style: TextStyle(fontWeight: FontWeight.bold)),
+        content: Text('Remove "${item.fileName}" from the transfer list?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('Keep', style: TextStyle(color: Theme.of(context).primaryColor)),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              ref.read(transferQueueProvider.notifier).removeItem(item.id);
+            },
+            child: const Text('Remove', style: TextStyle(color: Colors.red, fontWeight: FontWeight.bold)),
           ),
         ],
       ),
@@ -743,6 +853,7 @@ class _TransferCard extends StatelessWidget {
   final VoidCallback onCancel;
   final VoidCallback onResume;
   final VoidCallback onRetry;
+  final VoidCallback onRemove;
 
   const _TransferCard({
     required this.item,
@@ -752,6 +863,7 @@ class _TransferCard extends StatelessWidget {
     required this.onCancel,
     required this.onResume,
     required this.onRetry,
+    required this.onRemove,
   });
 
   @override
@@ -877,13 +989,11 @@ class _TransferCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (!item.isCancelled) ...[
-                    const SizedBox(width: 12),
-                    AppAnimations.scaleOnTap(
-                      onTap: onCancel,
-                      child: Icon(Icons.close_rounded, color: ext.danger, size: 24),
-                    ),
-                  ],
+                  const SizedBox(width: 12),
+                  AppAnimations.scaleOnTap(
+                    onTap: onRemove,
+                    child: Icon(Icons.delete_outline_rounded, color: ext.textMuted, size: 24),
+                  ),
                 ])
               else
                 Row(children: [
@@ -898,6 +1008,13 @@ class _TransferCard extends StatelessWidget {
                     AppAnimations.scaleOnTap(
                       onTap: onCancel,
                       child: Icon(Icons.close_rounded, color: ext.danger, size: 24),
+                    ),
+                  ],
+                  if (item.isCancelled) ...[
+                    const SizedBox(width: 12),
+                    AppAnimations.scaleOnTap(
+                      onTap: onRemove,
+                      child: Icon(Icons.delete_outline_rounded, color: ext.textMuted, size: 24),
                     ),
                   ],
                 ]),

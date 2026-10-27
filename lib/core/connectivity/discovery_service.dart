@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:wifi_ftp/core/data/models/device_model.dart';
 import 'package:wifi_ftp/core/connectivity/wifi_service.dart';
 import 'package:wifi_ftp/core/networking/tcp_server.dart';
+import 'package:wifi_ftp/core/transfer/protocol_constants.dart';
 
 class DiscoveryOrchestrator {
   final WifiService wifiService = WifiService();
@@ -17,7 +18,7 @@ class DiscoveryOrchestrator {
     debugPrint('[ORCHESTRATOR] Starting hybrid discovery...');
 
     // Start TCP server FIRST so peers can connect to us
-    await tcpServer.start(localDevice.port);
+    await tcpServer.start(ProtocolConstants.controlPort);
 
     _wifiSubscription?.cancel();
     // 1. Wi-Fi LAN Discovery (Primary)

@@ -73,7 +73,7 @@ class _DiscoveryScreenState extends ConsumerState<DiscoveryScreen> {
       deviceName: deviceName,
       deviceType: deviceType,
       ip: '',
-      port: ref.read(settingsProvider).controlPort,
+      port: 45556,
     );
 
     await _connection.startDiscovery(localDevice);

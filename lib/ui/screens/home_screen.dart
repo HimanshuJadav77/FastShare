@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -13,12 +14,14 @@ class HomeScreen extends ConsumerWidget {
     BuildContext context,
     WidgetRef ref,
   ) async {
-    await [
-      Permission.location,
-      Permission.storage,
-      Permission.nearbyWifiDevices,
-      Permission.manageExternalStorage,
-    ].request();
+    if (Platform.isAndroid) {
+      await [
+        Permission.location,
+        Permission.storage,
+        Permission.nearbyWifiDevices,
+        Permission.manageExternalStorage,
+      ].request();
+    }
     if (!context.mounted) return;
     final connection = ref.read(appConnectionProvider);
     if (connection.isConnected) {

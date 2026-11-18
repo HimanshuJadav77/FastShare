@@ -1,4 +1,4 @@
-package com.example.wifi_ftp
+package com.sagecoder.fastshare
 
 import android.content.Intent
 import android.content.ContentUris

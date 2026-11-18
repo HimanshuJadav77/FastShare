@@ -1,7 +1,10 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:wifi_ftp/core/providers.dart';
-import 'package:wifi_ftp/core/transfer/background_service.dart';
+import 'package:fastshare/core/providers.dart';
+import 'package:fastshare/core/transfer/background_service.dart';
+import 'package:fastshare/core/utilities/permission_helper.dart';
+import 'package:fastshare/ui/widgets/shared/fast_share_logo.dart';
 
 class SplashScreen extends ConsumerStatefulWidget {
   const SplashScreen({super.key});
@@ -18,9 +21,24 @@ class _SplashScreenState extends ConsumerState<SplashScreen> {
   }
 
   Future<void> _initializeApp() async {
-    await BackgroundService().init();
-    await ref.read(transferHistoryProvider.notifier).load();
-    await ref.read(settingsProvider.notifier).loadSettings();
+    // Initialize background services and request Android storage permissions on load
+    if (Platform.isAndroid) {
+      BackgroundService().init().catchError((e) {
+        debugPrint('[SPLASH] BackgroundService init error: $e');
+      });
+      await PermissionHelper.requestAppPermissions();
+    }
+
+    ref.read(settingsProvider.notifier).loadSettings().catchError((e) {
+      debugPrint('[SPLASH] Settings load error: $e');
+    });
+
+    ref.read(transferHistoryProvider.notifier).load().catchError((e) {
+      debugPrint('[SPLASH] TransferHistory load error: $e');
+    });
+
+    // Predictable, smooth branded splash duration
+    await Future.delayed(const Duration(milliseconds: 400));
 
     if (mounted) {
       Navigator.pushReplacementNamed(context, '/home');
@@ -35,44 +53,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Container(
-              width: 105,
-              height: 105,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(28),
-                boxShadow: [
-                  BoxShadow(
-                    color: Theme.of(context).primaryColor.withValues(alpha: 0.25),
-                    blurRadius: 30,
-                    offset: const Offset(0, 10),
-                  ),
-                ],
-              ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(28),
-                child: Image.asset(
-                  'assets/logo.png',
-                  width: 105,
-                  height: 105,
-                  fit: BoxFit.cover,
-                  errorBuilder: (context, error, stackTrace) => Container(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [
-                          Theme.of(context).primaryColor,
-                          Theme.of(context).primaryColor.withValues(alpha: 0.7),
-                        ],
-                      ),
-                    ),
-                    child: const Icon(
-                      Icons.swap_horizontal_circle_rounded,
-                      size: 56,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            const FastShareLogo(size: 88, showGlow: true),
             const SizedBox(height: 24),
             Text(
               'FastShare',

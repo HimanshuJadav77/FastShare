@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
-import 'package:wifi_ftp/ui/adaptive/desktop_background.dart';
+import 'package:fastshare/ui/adaptive/desktop_background.dart';
 
 abstract class AdaptiveNotifications {
   static final DesktopBackgroundManager _desktopManager = DesktopBackgroundManager();

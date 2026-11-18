@@ -1,8 +1,8 @@
 class ProtocolConstants {
   static const int version = 2;
   static const int chunkSize = 4 * 1024 * 1024;
-  static const int parallelStreamsAndroid = 1;
-  static const int parallelStreamsDesktop = 2;
+  static const int parallelStreamsAndroid = 2;
+  static const int parallelStreamsDesktop = 4;
   static const int dataPort = 45557;
   static const int controlPort = 45556;
   static const int discoveryPort = 45555;

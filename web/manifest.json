@@ -1,11 +1,11 @@
 {
-    "name": "wifi_ftp",
-    "short_name": "wifi_ftp",
+    "name": "FastShare",
+    "short_name": "FastShare",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#000000",
+    "theme_color": "#FF6B00",
+    "description": "FastShare - Pitch-Black OLED Local P2P File Sharing",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

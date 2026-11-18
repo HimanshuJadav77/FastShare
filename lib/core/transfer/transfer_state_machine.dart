@@ -1,5 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:wifi_ftp/core/utilities/fast_logger.dart';
+import 'package:fastshare/core/utilities/fast_logger.dart';
 
 enum TransferState {
   idle,
@@ -44,3 +44,44 @@ class TransferStateMachine extends Notifier<TransferState> {
 final transferStateMachineProvider = NotifierProvider<TransferStateMachine, TransferState>(() {
   return TransferStateMachine();
 });
+
+/// Explicit per-transfer phases providing observability into the file transmission pipeline.
+enum TransferPhase {
+  waiting,
+  connecting,
+  handshaking,
+  transferring,
+  flushing,
+  verifying,
+  acknowledging,
+  completed,
+  stalled,
+  recovering,
+  failed,
+}
+
+class TransferPhaseTracker {
+  TransferPhase _phase = TransferPhase.waiting;
+  TransferPhase get phase => _phase;
+
+  void transition(TransferPhase newPhase, [String? fileId]) {
+    if (_phase == newPhase) return;
+    final old = _phase;
+    _phase = newPhase;
+    FastLogger.info(
+      'Transfer phase transition: ${old.name} ➔ ${newPhase.name}${fileId != null ? " ($fileId)" : ""}',
+      category: 'PHASE',
+    );
+  }
+
+  bool get isActive => [
+    TransferPhase.handshaking,
+    TransferPhase.transferring,
+    TransferPhase.flushing,
+    TransferPhase.verifying,
+    TransferPhase.acknowledging,
+  ].contains(_phase);
+
+  bool get isTerminal =>
+      _phase == TransferPhase.completed || _phase == TransferPhase.failed;
+}

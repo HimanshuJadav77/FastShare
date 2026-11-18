@@ -4,12 +4,36 @@ import 'package:flutter/foundation.dart';
 enum LogLevel { debug, info, warning, error }
 
 class FastLogger {
-  static void log(String message, {String category = 'APP', LogLevel level = LogLevel.info, Object? error, StackTrace? stackTrace}) {
+  static const int maxBufferEntries = 500;
+  static final List<String> _logBuffer = [];
+
+  /// Retrieves unmodifiable copy of recent in-memory log entries.
+  static List<String> get recentLogs => List.unmodifiable(_logBuffer);
+
+  /// Exports all buffered log messages as a single newline-separated text block.
+  static String exportLogs() => _logBuffer.join('\n');
+
+  /// Clears the in-memory diagnostic buffer.
+  static void clearLogs() => _logBuffer.clear();
+
+  static void log(
+    String message, {
+    String category = 'APP',
+    LogLevel level = LogLevel.info,
+    Object? error,
+    StackTrace? stackTrace,
+  }) {
     if (kReleaseMode && level == LogLevel.debug) return;
 
     final timestamp = DateTime.now().toIso8601String().substring(11, 23);
     final prefix = '[$timestamp][$category][${level.name.toUpperCase()}]';
     final fullMsg = '$prefix $message';
+
+    if (_logBuffer.length >= maxBufferEntries) {
+      _logBuffer.removeAt(0);
+    }
+    _logBuffer.add(fullMsg);
+    if (error != null) _logBuffer.add('   [ERROR]: $error');
 
     if (kDebugMode) {
       debugPrint(fullMsg);

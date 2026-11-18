@@ -2,21 +2,38 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:wifi_ftp/core/utilities/fast_logger.dart';
-import 'package:wifi_ftp/core/security/input_validator.dart';
+import 'package:fastshare/core/utilities/fast_logger.dart';
+import 'package:fastshare/core/security/input_validator.dart';
+import 'package:fastshare/core/security/rate_limiter.dart';
 
 class TcpServer {
   ServerSocket? _serverSocket;
   final List<Socket> _clients = [];
   final Set<Socket> _dataSockets = {};
   final StreamController<Map<String, dynamic>> _messageController = StreamController.broadcast();
+  final RateLimiter _connectionRateLimiter = RateLimiter(maxAttempts: 10, window: const Duration(seconds: 5));
 
-  void Function(String remoteIp, int remotePort, String deviceName, String deviceId, Socket socket)? onPeerConnected;
+  void Function(String remoteIp, int remotePort, String deviceName, String deviceId, Socket socket, [Map<String, dynamic>? metadata])? onPeerConnected;
   void Function(Socket socket)? onPeerDisconnected;
   void Function(Map<String, dynamic> message)? onControlMessage;
 
   Stream<Map<String, dynamic>> get messages => _messageController.stream;
   bool get isRunning => _serverSocket != null;
+
+  bool _isSessionLocked = false;
+  String? _lockedPeerIp;
+
+  void lockSession(String peerIp) {
+    _isSessionLocked = true;
+    _lockedPeerIp = peerIp;
+    FastLogger.info('Session locked exclusively to peer IP: $peerIp', category: 'TCP-SERVER');
+  }
+
+  void unlockSession() {
+    _isSessionLocked = false;
+    _lockedPeerIp = null;
+    FastLogger.info('Session unlocked', category: 'TCP-SERVER');
+  }
 
   static const int _maxControlBufferBytes = 16 * 1024; // 16 KB buffer limit per control line
 
@@ -31,7 +48,24 @@ class TcpServer {
       FastLogger.info('Listening on port $port', category: 'TCP-SERVER');
 
       _serverSocket!.listen((Socket client) {
-        FastLogger.info('New connection from ${client.remoteAddress.address}:${client.remotePort}', category: 'TCP-SERVER');
+        final rawIp = client.remoteAddress.address;
+        final clientIp = rawIp.startsWith('::ffff:') ? rawIp.substring(7) : rawIp;
+
+        if (!_connectionRateLimiter.allow(clientIp)) {
+          FastLogger.warning('Connection throttled by rate limiter: $clientIp', category: 'TCP-SERVER');
+          _safeWrite(client, '${jsonEncode({'type': 'BUSY', 'reason': 'Too many connection attempts'})}\n');
+          client.destroy();
+          return;
+        }
+
+        if (_isSessionLocked && clientIp != _lockedPeerIp) {
+          FastLogger.warning('Rejected connection from unauthorized IP: $clientIp (Session locked to $_lockedPeerIp)', category: 'TCP-SERVER');
+          _safeWrite(client, '${jsonEncode({'type': 'BUSY', 'reason': 'FastShare session locked'})}\n');
+          client.destroy();
+          return;
+        }
+
+        FastLogger.info('New connection from $clientIp:${client.remotePort}', category: 'TCP-SERVER');
         _clients.add(client);
         client.done.catchError((_) {});
 
@@ -77,14 +111,19 @@ class TcpServer {
                     FastLogger.debug('Signal: ${json['type']}', category: 'TCP-SERVER');
                     
                     if (json['type'] == 'HELLO_PC') {
-                      onPeerConnected?.call(client.remoteAddress.address, client.remotePort, json['device_name'] ?? 'Unknown', json['device_id'] ?? '', client);
+                      onPeerConnected?.call(clientIp, client.remotePort, json['device_name'] ?? 'Unknown', json['device_id'] ?? '', client, json);
                     } else if (json['type'] == 'PING') {
                       _safeWrite(client, '${jsonEncode({'type': 'PONG'})}\n');
+                      onControlMessage?.call(json);
+                    } else if (json['type'] == 'PONG') {
+                      onControlMessage?.call(json);
                     } else if (json['type'] == 'DISCONNECT') {
                       onPeerDisconnected?.call(client);
                     } else if (json['type'] == 'CANCEL_TRANSFER' || 
                                json['type'] == 'PAUSE_TRANSFER' || 
                                json['type'] == 'RESUME_TRANSFER' || 
+                               json['type'] == 'REQUEST_RETRY' || 
+                               json['type'] == 'RETRY_TRANSFER' || 
                                json['type'] == 'SESSION_FILES') {
                       onControlMessage?.call(json);
                     } else if (json['type'] == 'DATA_INIT') {
@@ -125,7 +164,12 @@ class TcpServer {
             _dataSockets.remove(client);
           },
         );
-      });
+      },
+      onError: (err) {
+        FastLogger.error('ServerSocket error: $err', category: 'TCP-SERVER');
+      },
+      cancelOnError: false,
+    );
     } catch (e) {
       FastLogger.error('FAILED to start TCP server: $e', category: 'TCP-SERVER');
     }

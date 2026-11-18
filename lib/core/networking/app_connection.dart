@@ -1,20 +1,23 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'package:flutter/material.dart';
-import 'package:wifi_ftp/core/data/models/device_model.dart';
-import 'package:wifi_ftp/core/connectivity/discovery_service.dart';
-import 'package:wifi_ftp/core/networking/tcp_server.dart';
-import 'package:wifi_ftp/core/networking/dialog_manager.dart';
-import 'package:wifi_ftp/core/transfer/file_transfer_service.dart';
-import 'package:wifi_ftp/core/transfer/transfer_queue.dart';
-import 'package:wifi_ftp/core/transfer/background_service.dart';
-import 'package:wifi_ftp/core/transfer/protocol_constants.dart';
-import 'package:wifi_ftp/core/utilities/fast_logger.dart';
-import 'package:wifi_ftp/core/providers.dart';
-import 'package:wifi_ftp/core/security/input_validator.dart';
-import 'package:wifi_ftp/main.dart';
+import 'package:uuid/uuid.dart';
+import 'package:fastshare/core/data/models/device_model.dart';
+import 'package:fastshare/core/connectivity/discovery_service.dart';
+import 'package:fastshare/core/networking/tcp_server.dart';
+import 'package:fastshare/core/networking/dialog_manager.dart';
+import 'package:fastshare/core/networking/session_manager.dart';
+import 'package:fastshare/core/networking/heartbeat_manager.dart';
+import 'package:fastshare/core/transfer/file_transfer_service.dart';
+import 'package:fastshare/core/transfer/transfer_queue.dart';
+import 'package:fastshare/core/transfer/background_service.dart';
+import 'package:fastshare/core/transfer/adaptive_config.dart';
+import 'package:fastshare/core/transfer/protocol_constants.dart';
+import 'package:fastshare/core/utilities/fast_logger.dart';
+import 'package:fastshare/core/providers.dart';
+import 'package:fastshare/core/security/input_validator.dart';
+import 'package:fastshare/core/services/service_registry.dart';
 
 enum ConnectionState {
   idle,
@@ -31,6 +34,7 @@ class PendingConnectionRequest {
   final String remoteIp;
   final int remotePort;
   final Socket socket;
+  final Map<String, dynamic>? metadata;
 
   PendingConnectionRequest({
     required this.deviceName,
@@ -38,6 +42,7 @@ class PendingConnectionRequest {
     required this.remoteIp,
     required this.remotePort,
     required this.socket,
+    this.metadata,
   });
 }
 
@@ -50,65 +55,159 @@ class AppConnection extends ChangeNotifier {
     orchestrator.tcpServer.onControlMessage = (json) {
       final type = json['type'];
       final id = json['id'] as String? ?? '';
-      if (type == 'PAUSE_TRANSFER') {
+      if (type == 'PING') {
+        _heartbeatManager.resetFailures();
         try {
-          FileTransferService().pauseSender(id);
+          _controlSocket?.write('${jsonEncode({'type': 'PONG'})}\n');
         } catch (_) {}
+      } else if (type == 'PONG') {
+        _heartbeatManager.resetFailures();
+      } else if (type == 'REQUEST_RETRY') {
+        FastLogger.info(
+          'Received REQUEST_RETRY via tcpServer for item $id',
+          category: 'CONNECTION',
+        );
+        if (_connectedDevice != null) {
+          fileTransfer.setPeerIp(_connectedDevice!.ip);
+        }
+        fileTransfer.forceRetrySender(id);
+      } else if (type == 'RETRY_TRANSFER' || type == 'RESET_FILE') {
+        FastLogger.info(
+          'Received $type via tcpServer for item $id',
+          category: 'CONNECTION',
+        );
+        fileTransfer.resetReceiverForRetry(id);
+      } else if (type == 'PAUSE_TRANSFER') {
         try {
-          _queue.pauseItem(id);
-        } catch (_) {}
+          FileTransferService().pauseTransfer(id);
+        } catch (e) {
+          FastLogger.warning(
+            'Error pausing transfer $id: $e',
+            category: 'CONNECTION',
+          );
+        }
       } else if (type == 'RESUME_TRANSFER') {
         try {
-          FileTransferService().resumeSender(id);
-        } catch (_) {}
-        try {
-          _queue.resumeItem(id);
-        } catch (_) {}
+          FileTransferService().resumeTransfer(id);
+        } catch (e) {
+          FastLogger.warning(
+            'Error resuming transfer $id: $e',
+            category: 'CONNECTION',
+          );
+        }
       } else if (type == 'CANCEL_TRANSFER') {
         try {
-          final itemName = appProviderContainer
-              .read(transferQueueProvider)
-              .firstWhere((i) => i.id == id)
+          FileTransferService().cancelTransfer(id);
+          final itemName = ServiceRegistry.read(transferQueueProvider)
+              .firstWhere(
+                (i) => i.id == id,
+                orElse: () => TransferItem(
+                  id: id,
+                  fileName: 'File',
+                  fileSize: 0,
+                  direction: TransferDirection.receiving,
+                  status: TransferItemStatus.failed,
+                  localFile: null,
+                ),
+              )
               .fileName;
-          _queue.cancelItem(id);
           _showCancelledPopup(itemName);
-        } catch (_) {}
+        } catch (e) {
+          FastLogger.warning(
+            'Error cancelling queue item $id: $e',
+            category: 'CONNECTION',
+          );
+        }
+      } else if (type == 'SESSION_FILES') {
+        final files = json['files'] as List<dynamic>? ?? [];
+        for (final f in files) {
+          try {
+            final item = TransferItem(
+              id: f['id'] as String,
+              fileName: InputValidator.sanitizeFileName(f['name'] as String),
+              fileSize: f['size'] as int,
+              batchIndex: f['batch_index'] as int,
+              batchTotal: f['batch_total'] as int,
+              direction: TransferDirection.receiving,
+              status: TransferItemStatus.waiting,
+            );
+            _queue.addItem(item);
+          } catch (_) {}
+        }
       }
     };
   }
 
   ConnectionState _state = ConnectionState.idle;
   DeviceModel? _connectedDevice;
+  final List<DeviceModel> _connectedDevices = [];
   DeviceModel? _localDevice;
   Socket? _controlSocket;
-  Timer? _heartbeatTimer;
   PendingConnectionRequest? _pendingRequest;
   StreamSubscription? _controlSocketSub;
-  int _heartbeatFailures = 0;
-  String _sessionToken = '';
+  String _connectionStep = '';
+  String? _lastConnectionError;
 
-  static GlobalKey<NavigatorState>? navigatorKey;
+  final SessionManager _sessionManager = SessionManager();
+  late final HeartbeatManager _heartbeatManager = HeartbeatManager(
+    onTimeout: _onRemoteDisconnect,
+    dataPlane: fileTransfer.dataPlane,
+    isTransferAdvancing: () => fileTransfer.isTransferAdvancing,
+  );
+
+  static GlobalKey<NavigatorState>? get navigatorKey =>
+      ServiceRegistry.navigatorKey;
 
   final DiscoveryOrchestrator orchestrator = DiscoveryOrchestrator();
   final FileTransferService fileTransfer = FileTransferService();
 
   TransferQueueNotifier get _queue =>
-      appProviderContainer.read(transferQueueProvider.notifier);
+      ServiceRegistry.read(transferQueueProvider.notifier);
 
   ConnectionState get state => _state;
   DeviceModel? get connectedDevice => _connectedDevice;
+  List<DeviceModel> get connectedDevices => _connectedDevices.isNotEmpty
+      ? List.unmodifiable(_connectedDevices)
+      : (_connectedDevice != null ? [_connectedDevice!] : []);
+
+  void selectActiveDevice(DeviceModel device) {
+    if (_connectedDevices.any((d) => d.ip == device.ip)) {
+      _connectedDevice = device;
+      fileTransfer.setPeerIp(device.ip);
+      notifyListeners();
+    }
+  }
+
+  void disconnectDevice(DeviceModel device) {
+    _connectedDevices.removeWhere((d) => d.ip == device.ip);
+    if (_connectedDevice?.ip == device.ip) {
+      if (_connectedDevices.isNotEmpty) {
+        _connectedDevice = _connectedDevices.first;
+        fileTransfer.setPeerIp(_connectedDevice!.ip);
+      } else {
+        disconnect();
+      }
+    }
+    notifyListeners();
+  }
+
   DeviceModel? get localDevice => _localDevice;
   PendingConnectionRequest? get pendingRequest => _pendingRequest;
-  String get sessionToken => _sessionToken;
+  String get sessionToken => _sessionManager.currentToken;
+  SessionManager get sessionManager => _sessionManager;
+  HeartbeatManager get heartbeatManager => _heartbeatManager;
+  String get connectionStep => _connectionStep;
+  String? get lastConnectionError => _lastConnectionError;
   bool get isConnected =>
-      _state == ConnectionState.connected ||
-      _state == ConnectionState.transferring;
+      _connectedDevice != null &&
+      _state != ConnectionState.disconnected &&
+      _state != ConnectionState.connecting;
+  bool get isDiscovering => orchestrator.isDiscovering;
   TcpServer get tcpServer => orchestrator.tcpServer;
 
-  String _generateSessionToken() {
-    final rand = Random.secure();
-    final values = List<int>.generate(32, (i) => rand.nextInt(256));
-    return base64Url.encode(values);
+  void _setConnectionStep(String step) {
+    _connectionStep = step;
+    Future.microtask(() => notifyListeners());
   }
 
   void _setState(ConnectionState newState) {
@@ -119,11 +218,12 @@ class AppConnection extends ChangeNotifier {
     );
 
     // Sync Riverpod State Machine
-    final smNotifier = appProviderContainer.read(
+    final smNotifier = ServiceRegistry.read(
       transferStateMachineProvider.notifier,
     );
     switch (newState) {
       case ConnectionState.idle:
+        orchestrator.tcpServer.unlockSession();
         smNotifier.transitionTo(TransferState.idle);
         break;
       case ConnectionState.discovering:
@@ -133,12 +233,16 @@ class AppConnection extends ChangeNotifier {
         smNotifier.transitionTo(TransferState.connecting);
         break;
       case ConnectionState.connected:
+        if (_connectedDevice?.ip.isNotEmpty == true) {
+          orchestrator.tcpServer.lockSession(_connectedDevice!.ip);
+        }
         smNotifier.transitionTo(TransferState.connected);
         break;
       case ConnectionState.transferring:
         smNotifier.transitionTo(TransferState.sending);
         break;
       case ConnectionState.disconnected:
+        orchestrator.tcpServer.unlockSession();
         smNotifier.transitionTo(TransferState.disconnected);
         break;
     }
@@ -188,18 +292,44 @@ class AppConnection extends ChangeNotifier {
       for (final line in msg.split('\n')) {
         final trimmed = line.trim();
         if (trimmed.isEmpty) continue;
-        
+
         // Validate and sanitize input
         final validated = InputValidator.validateControlMessage(trimmed);
         if (validated == null) {
-          FastLogger.warning('Rejected invalid control message', category: 'CONNECTION');
+          FastLogger.warning(
+            'Rejected invalid control message',
+            category: 'CONNECTION',
+          );
           continue;
         }
 
         final type = validated['type'] as String;
         final id = validated['id'] as String? ?? '';
-        
-        if (type == 'DISCONNECT') {
+
+        if (type == 'PING') {
+          if (_controlSocket != null) {
+            try {
+              _controlSocket!.write('${jsonEncode({'type': 'PONG'})}\n');
+            } catch (_) {}
+          }
+        } else if (type == 'PONG') {
+          _heartbeatManager.resetFailures();
+        } else if (type == 'REQUEST_RETRY') {
+          FastLogger.info(
+            'Received REQUEST_RETRY from peer for item $id',
+            category: 'CONNECTION',
+          );
+          if (_connectedDevice != null) {
+            fileTransfer.setPeerIp(_connectedDevice!.ip);
+          }
+          fileTransfer.forceRetrySender(id);
+        } else if (type == 'RETRY_TRANSFER' || type == 'RESET_FILE') {
+          FastLogger.info(
+            'Received $type from peer for item $id',
+            category: 'CONNECTION',
+          );
+          fileTransfer.resetReceiverForRetry(id);
+        } else if (type == 'DISCONNECT') {
           FastLogger.info(
             'Remote device sent DISCONNECT',
             category: 'CONNECTION',
@@ -207,27 +337,45 @@ class AppConnection extends ChangeNotifier {
           _onRemoteDisconnect();
         } else if (type == 'PAUSE_TRANSFER') {
           try {
-            FileTransferService().pauseSender(id);
-          } catch (_) {}
-          try {
-            _queue.pauseItem(id);
-          } catch (_) {}
+            FileTransferService().pauseTransfer(id);
+          } catch (e) {
+            FastLogger.warning(
+              'Error pausing transfer $id: $e',
+              category: 'CONNECTION',
+            );
+          }
         } else if (type == 'RESUME_TRANSFER') {
           try {
-            FileTransferService().resumeSender(id);
-          } catch (_) {}
-          try {
-            _queue.resumeItem(id);
-          } catch (_) {}
+            FileTransferService().resumeTransfer(id);
+          } catch (e) {
+            FastLogger.warning(
+              'Error resuming transfer $id: $e',
+              category: 'CONNECTION',
+            );
+          }
         } else if (type == 'CANCEL_TRANSFER') {
           try {
-            final itemName = appProviderContainer
-                .read(transferQueueProvider)
-                .firstWhere((i) => i.id == id)
+            FileTransferService().cancelTransfer(id);
+            final itemName = ServiceRegistry.read(transferQueueProvider)
+                .firstWhere(
+                  (i) => i.id == id,
+                  orElse: () => TransferItem(
+                    id: id,
+                    fileName: 'File',
+                    fileSize: 0,
+                    direction: TransferDirection.receiving,
+                    status: TransferItemStatus.failed,
+                    localFile: null,
+                  ),
+                )
                 .fileName;
-            _queue.cancelItem(id);
             _showCancelledPopup(itemName);
-          } catch (_) {}
+          } catch (e) {
+            FastLogger.warning(
+              'Error cancelling queue item $id: $e',
+              category: 'CONNECTION',
+            );
+          }
         } else if (type == 'SESSION_FILES') {
           final files = validated['files'] as List<dynamic>? ?? [];
           for (final f in files) {
@@ -253,7 +401,7 @@ class AppConnection extends ChangeNotifier {
     if (_controlSocket == null) return;
     try {
       _controlSocket!.write(
-        '${jsonEncode({'type': type, 'id': id, 'token': _sessionToken})}\n',
+        '${jsonEncode({'type': type, 'id': id, 'token': sessionToken})}\n',
       );
     } catch (e) {
       FastLogger.error(
@@ -278,7 +426,7 @@ class AppConnection extends ChangeNotifier {
           )
           .toList();
       _controlSocket!.write(
-        '${jsonEncode({'type': 'SESSION_FILES', 'files': filesJson, 'token': _sessionToken})}\n',
+        '${jsonEncode({'type': 'SESSION_FILES', 'files': filesJson, 'token': sessionToken})}\n',
       );
     } catch (e) {
       FastLogger.error(
@@ -325,11 +473,8 @@ class AppConnection extends ChangeNotifier {
   void _onRemoteDisconnect() {
     if (!isConnected && _state != ConnectionState.connecting) return;
 
-    _heartbeatFailures = 0;
-
     final wasDevice = _connectedDevice?.deviceName ?? 'Unknown';
-    _heartbeatTimer?.cancel();
-    _heartbeatTimer = null;
+    _heartbeatManager.stop();
     _controlSocketSub?.cancel();
     _controlSocketSub = null;
 
@@ -338,17 +483,21 @@ class AppConnection extends ChangeNotifier {
     } catch (_) {}
     _controlSocket = null;
     _connectedDevice = null;
-    _sessionToken = '';
+    _connectedDevices.clear();
+    _sessionManager.clear();
 
-    final queue = appProviderContainer.read(transferQueueProvider);
+    final queue = ServiceRegistry.read(transferQueueProvider);
     for (final item in queue) {
-      if (item.status == TransferItemStatus.transferring) {
+      if (item.status == TransferItemStatus.transferring ||
+          item.status == TransferItemStatus.stalled ||
+          item.status == TransferItemStatus.recovering) {
         _queue.failItem(item.id);
       }
     }
 
     fileTransfer.stopReceiver();
     fileTransfer.stopAllSenders();
+    fileTransfer.resetNegotiatedChunkSize();
     BackgroundService().showDisconnectionNotification(wasDevice);
     _setState(ConnectionState.disconnected);
     FastLogger.info('Remote disconnected: $wasDevice', category: 'CONNECTION');
@@ -359,8 +508,12 @@ class AppConnection extends ChangeNotifier {
     int remotePort,
     String deviceName,
     String deviceId,
-    Socket socket,
-  ) {
+    Socket socket, [
+    Map<String, dynamic>? metadata,
+  ]) {
+    final cleanIp = remoteIp.startsWith('::ffff:')
+        ? remoteIp.substring(7)
+        : remoteIp;
     if (isConnected) {
       FastLogger.info(
         'Already connected, rejecting incoming from $deviceName',
@@ -371,16 +524,17 @@ class AppConnection extends ChangeNotifier {
     }
 
     FastLogger.info(
-      'Incoming connection request from $deviceName @ $remoteIp',
+      'Incoming connection request from $deviceName @ $cleanIp',
       category: 'CONNECTION',
     );
 
     _pendingRequest = PendingConnectionRequest(
       deviceName: deviceName,
       deviceId: deviceId,
-      remoteIp: remoteIp,
+      remoteIp: cleanIp,
       remotePort: remotePort,
       socket: socket,
+      metadata: metadata,
     );
     Future.microtask(() => notifyListeners());
     _showConnectionDialog();
@@ -429,12 +583,12 @@ class AppConnection extends ChangeNotifier {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '${req.deviceName} wants to connect',
+              '${req.deviceName} Wants To Connect',
               style: const TextStyle(color: Colors.white, fontSize: 16),
             ),
             const SizedBox(height: 8),
             Text(
-              'Allow this device to send and receive files?',
+              'Allow This Device To Send And Receive Files?',
               style: TextStyle(
                 color: Colors.white.withValues(alpha: 0.6),
                 fontSize: 14,
@@ -468,26 +622,34 @@ class AppConnection extends ChangeNotifier {
     if (req == null) return;
     _pendingRequest = null;
 
-    _sessionToken = _generateSessionToken();
+    final token = _sessionManager.generateToken();
+
+    final localCap = ChunkNegotiator.getLocalCapability(
+      speedMode: fileTransfer.transferSpeedMode,
+    );
+    final peerCap = ChunkCapability.fromJson(req.metadata ?? {});
+    final negotiatedChunk = ChunkNegotiator.negotiate(
+      local: localCap,
+      peerMin: peerCap.minChunk,
+      peerMax: peerCap.maxChunk,
+      peerPreferred: peerCap.preferredChunk,
+    );
+    fileTransfer.setNegotiatedChunkSize(negotiatedChunk);
 
     try {
       req.socket.write(
         '${jsonEncode({
           'type': 'OK',
           'message': 'Connected',
-          'token': _sessionToken,
+          'token': token,
           'protocol_version': ProtocolConstants.version,
-          'chunk_size': ProtocolConstants.chunkSize,
-          'parallel_streams': Platform.isAndroid ? ProtocolConstants.parallelStreamsAndroid : ProtocolConstants.parallelStreamsDesktop,
-          'capabilities': [
-            ProtocolConstants.capabilityResume,
-            ProtocolConstants.capabilityCrc32,
-            ProtocolConstants.capabilityParallel,
-          ],
+          'chunk_size': negotiatedChunk,
+          'parallel_streams': fileTransfer.parallelStreams,
+          'capabilities': [ProtocolConstants.capabilityResume, ProtocolConstants.capabilityCrc32, ProtocolConstants.capabilityParallel],
         })}\n',
       );
       FastLogger.info(
-        'Sent OK with session token to ${req.deviceName}',
+        'Sent OK (chunk=${negotiatedChunk ~/ (1024 * 1024)}MB) with session token to ${req.deviceName}',
         category: 'CONNECTION',
       );
     } catch (e) {
@@ -504,17 +666,23 @@ class AppConnection extends ChangeNotifier {
       ip: req.remoteIp,
       port: 45556,
     );
+    if (!_connectedDevices.any((d) => d.ip == _connectedDevice!.ip)) {
+      _connectedDevices.add(_connectedDevice!);
+    }
     _controlSocket = req.socket;
 
-    _startHeartbeat(req.socket);
+    _heartbeatManager.start(req.socket);
 
     fileTransfer.connectedDeviceName = req.deviceName;
-    fileTransfer.sessionToken = _sessionToken;
+    fileTransfer.sessionToken = token;
+    fileTransfer.setPeerIp(req.remoteIp);
+    fileTransfer.updateReceiverConfig();
     fileTransfer.startReceiver();
 
     BackgroundService().showConnectedNotification(req.deviceName);
 
     _setState(ConnectionState.connected);
+    _setConnectionStep('Connected');
     FastLogger.info(
       'Accepted connection from ${req.deviceName}',
       category: 'CONNECTION',
@@ -546,37 +714,96 @@ class AppConnection extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> ensureServerListening() async {
+    await _ensureLocalDevice();
+  }
+
+  Future<void> _ensureLocalDevice() async {
+    if (_localDevice == null) {
+      final settings = ServiceRegistry.read(settingsProvider);
+      String deviceType = 'pc';
+      if (Platform.isAndroid) {
+        deviceType = 'android';
+      } else if (Platform.isWindows) {
+        deviceType = 'windows';
+      } else if (Platform.isMacOS) {
+        deviceType = 'macos';
+      } else if (Platform.isLinux) {
+        deviceType = 'linux';
+      }
+
+      _localDevice = DeviceModel(
+        deviceId: const Uuid().v4(),
+        deviceName: settings.deviceName,
+        deviceType: deviceType,
+        ip: '',
+        port: 45556,
+      );
+    }
+    if (!orchestrator.tcpServer.isRunning && _localDevice != null) {
+      orchestrator.tcpServer.onPeerConnected = _onIncomingPeerConnected;
+      await orchestrator.tcpServer.start(_localDevice!.port);
+    }
+  }
+
   Future<void> startDiscovery(DeviceModel local) async {
+    if (orchestrator.isDiscovering) {
+      FastLogger.info(
+        'Discovery already active in AppConnection',
+        category: 'CONNECTION',
+      );
+      return;
+    }
     _localDevice = local;
     orchestrator.tcpServer.onPeerConnected = _onIncomingPeerConnected;
-    _setState(ConnectionState.discovering);
+    if (_connectedDevice == null) {
+      _setState(ConnectionState.discovering);
+    }
     await orchestrator.startDiscovery(local);
   }
 
   void stopDiscovery() {
     orchestrator.stopDiscovery();
     if (_state == ConnectionState.discovering) {
-      _state = ConnectionState.idle;
-      FastLogger.info('State ➔ idle', category: 'CONNECTION');
+      _state = _connectedDevice != null
+          ? ConnectionState.connected
+          : ConnectionState.idle;
+      FastLogger.info('State ➔ ${_state.name}', category: 'CONNECTION');
       Future.microtask(() => notifyListeners());
     }
   }
 
-  Future<bool> connectToDevice(DeviceModel device) async {
-    const maxRetries = 3;
-    const baseRetryDelay = Duration(seconds: 2);
+  Future<bool> connectToDevice(DeviceModel device, [List<String>? candidateIps]) async {
+    if (_state == ConnectionState.connecting) {
+      FastLogger.warning(
+        'Connection already in progress, ignoring duplicate attempt',
+        category: 'CONNECTION',
+      );
+      return false;
+    }
+
+    _lastConnectionError = null;
+    await _ensureLocalDevice();
+
+    const maxRetries = 2;
+    const baseRetryDelay = Duration(seconds: 1);
+
+    final ipsToTry = <String>{
+      device.ip,
+      if (candidateIps != null) ...candidateIps,
+    }.where((ip) => ip.trim().isNotEmpty).toList();
 
     for (int attempt = 0; attempt <= maxRetries; attempt++) {
       if (attempt > 0) {
-        final delay = baseRetryDelay * (1 << (attempt - 1)); // 2s, 4s, 8s
-        FastLogger.info(
-          'Connection attempt ${attempt + 1}/${maxRetries + 1} to ${device.deviceName} after ${delay.inSeconds}s delay',
-          category: 'CONNECTION',
+        final delay = baseRetryDelay * attempt;
+        _setConnectionStep(
+          'Retrying connection (attempt ${attempt + 1}/${maxRetries + 1})…',
         );
         await Future.delayed(delay);
       }
 
       _setState(ConnectionState.connecting);
+      _setConnectionStep('Connecting to ${device.deviceName}…');
 
       orchestrator.stopDiscovery();
       if (!orchestrator.tcpServer.isRunning && _localDevice != null) {
@@ -585,21 +812,50 @@ class AppConnection extends ChangeNotifier {
       }
 
       try {
-        final socket = await Socket.connect(
-          device.ip,
-          device.port,
-          timeout: const Duration(seconds: 5),
-        );
+        Socket? socket;
+        String activeIp = device.ip;
+
+        for (final ip in ipsToTry) {
+          try {
+            socket = await Socket.connect(
+              ip,
+              device.port,
+              timeout: const Duration(seconds: 4),
+            );
+            activeIp = ip;
+            break;
+          } catch (_) {
+            continue;
+          }
+        }
+
+        if (socket == null) {
+          throw SocketException('Could not connect to ${device.deviceName} at $ipsToTry');
+        }
+
+        final targetDevice = device.copyWith(ip: activeIp);
         socket.done.catchError((_) {});
         _controlSocket = socket;
 
+        _setConnectionStep(
+          'Exchanging session credentials with ${device.deviceName}…',
+        );
+
+        final localCap = ChunkNegotiator.getLocalCapability(
+          speedMode: fileTransfer.transferSpeedMode,
+        );
         final handshake = jsonEncode({
           'type': 'HELLO_PC',
           'device_id': _localDevice?.deviceId ?? 'unknown',
           'device_name': _localDevice?.deviceName ?? 'Unknown',
           'protocol_version': ProtocolConstants.version,
-          'chunk_size': ProtocolConstants.chunkSize,
-          'parallel_streams': Platform.isAndroid ? ProtocolConstants.parallelStreamsAndroid : ProtocolConstants.parallelStreamsDesktop,
+          'chunk_size': localCap.preferredChunk,
+          'min_chunk_size': localCap.minChunk,
+          'max_chunk_size': localCap.maxChunk,
+          'preferred_chunk_size': localCap.preferredChunk,
+          'parallel_streams': Platform.isAndroid
+              ? ProtocolConstants.parallelStreamsAndroid
+              : ProtocolConstants.parallelStreamsDesktop,
           'capabilities': [
             ProtocolConstants.capabilityResume,
             ProtocolConstants.capabilityCrc32,
@@ -615,84 +871,90 @@ class AppConnection extends ChangeNotifier {
         final completer = Completer<bool>();
         final sub = socket.listen(
           (data) {
-            final msg = utf8.decode(data).trim();
-            if (msg.contains('"type":"OK"') || msg.contains('"type": "OK"')) {
+            final raw = utf8.decode(data);
+            for (final line in raw.split('\n')) {
+              final trimmed = line.trim();
+              if (trimmed.isEmpty) continue;
               try {
-                final json = jsonDecode(msg);
-                if (json['token'] != null) {
-                  _sessionToken = json['token'];
+                final json = jsonDecode(trimmed) as Map<String, dynamic>;
+                if (json['type'] == 'OK') {
+                  if (json['token'] != null && json['token'] is String) {
+                    _sessionManager.setToken(json['token'] as String);
+                  }
+                  final negotiatedChunk =
+                      (json['chunk_size'] as num?)?.toInt() ??
+                      ProtocolConstants.chunkSize;
+                  fileTransfer.setNegotiatedChunkSize(negotiatedChunk);
+                  if (!completer.isCompleted) completer.complete(true);
+                } else if (json['type'] == 'REJECTED') {
+                  _lastConnectionError =
+                      'Connection was rejected by ${device.deviceName}.';
+                  if (!completer.isCompleted) completer.complete(false);
                 }
               } catch (_) {}
-              if (!completer.isCompleted) completer.complete(true);
-            } else if (msg.contains('"type":"REJECTED"') ||
-                msg.contains('"type": "REJECTED"')) {
-              if (!completer.isCompleted) completer.complete(false);
             }
           },
           onError: (e) {
+            _lastConnectionError =
+                'Socket error communicating with ${device.deviceName}: $e';
             if (!completer.isCompleted) completer.complete(false);
           },
           onDone: () {
+            _lastConnectionError = 'Connection closed by ${device.deviceName}.';
             if (!completer.isCompleted) completer.complete(false);
           },
         );
 
         final ok = await completer.future.timeout(
-          const Duration(seconds: 15),
-          onTimeout: () => false,
+          const Duration(seconds: 12),
+          onTimeout: () {
+            _lastConnectionError =
+                'Timed out waiting for response from ${device.deviceName}.';
+            return false;
+          },
         );
 
         if (ok) {
-          _connectedDevice = device;
+          _setConnectionStep('Configuring high-speed data channel…');
+          _connectedDevice = targetDevice;
+          if (!_connectedDevices.any((d) => d.ip == targetDevice.ip)) {
+            _connectedDevices.add(targetDevice);
+          }
           _monitorControlSocket(socket, existingSub: sub);
-          _startHeartbeat(socket);
+          _heartbeatManager.start(socket);
 
-          fileTransfer.connectedDeviceName = device.deviceName;
-          fileTransfer.sessionToken = _sessionToken;
+          fileTransfer.connectedDeviceName = targetDevice.deviceName;
+          fileTransfer.sessionToken = _sessionManager.currentToken;
+          fileTransfer.setPeerIp(targetDevice.ip);
+          fileTransfer.updateReceiverConfig();
           fileTransfer.startReceiver();
 
-          BackgroundService().showConnectedNotification(device.deviceName);
+          BackgroundService().showConnectedNotification(targetDevice.deviceName);
 
           _setState(ConnectionState.connected);
+          _setConnectionStep('Connected');
           FastLogger.info(
-            'Connected to ${device.deviceName}',
+            'Connected to ${targetDevice.deviceName}',
             category: 'CONNECTION',
           );
           return true;
         } else {
           await sub.cancel();
           socket.destroy();
-          // Don't return false here - let the loop continue for retry
         }
       } catch (e) {
-        FastLogger.error('Connection attempt ${attempt + 1} failed: $e', category: 'CONNECTION');
-        // Continue to next retry attempt
+        _lastConnectionError =
+            'Could not reach ${device.deviceName}. Verify both devices are on the same Wi-Fi.';
+        FastLogger.error(
+          'Connection attempt ${attempt + 1} failed: $e',
+          category: 'CONNECTION',
+        );
       }
     }
 
     // All retries exhausted
     _setState(ConnectionState.disconnected);
     return false;
-  }
-
-  void _startHeartbeat(Socket socket) {
-    _heartbeatTimer?.cancel();
-    _heartbeatFailures = 0;
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      try {
-        socket.write('${jsonEncode({'type': 'PING'})}\n');
-        _heartbeatFailures = 0;
-      } catch (e) {
-        _heartbeatFailures++;
-        FastLogger.warning(
-          'Heartbeat failure ($_heartbeatFailures/2): $e',
-          category: 'CONNECTION',
-        );
-        if (_heartbeatFailures >= 2) {
-          _onRemoteDisconnect();
-        }
-      }
-    });
   }
 
   void disconnect() {
@@ -722,20 +984,23 @@ class AppConnection extends ChangeNotifier {
       }
     }
 
-    _heartbeatTimer?.cancel();
-    _heartbeatTimer = null;
+    _heartbeatManager.stop();
     _controlSocketSub?.cancel();
     _controlSocketSub = null;
     _connectedDevice = null;
-    _sessionToken = '';
+    _connectedDevices.clear();
+    _sessionManager.clear();
 
     fileTransfer.stopReceiver();
     fileTransfer.stopAllSenders();
+    fileTransfer.resetNegotiatedChunkSize();
     BackgroundService().showDisconnectionNotification(wasDevice);
 
-    final queue = appProviderContainer.read(transferQueueProvider);
+    final queue = ServiceRegistry.read(transferQueueProvider);
     for (final item in queue) {
-      if (item.status == TransferItemStatus.transferring) {
+      if (item.status == TransferItemStatus.transferring ||
+          item.status == TransferItemStatus.stalled ||
+          item.status == TransferItemStatus.recovering) {
         _queue.failItem(item.id);
       }
     }
@@ -755,10 +1020,14 @@ class AppConnection extends ChangeNotifier {
     }
   }
 
+  void cleanup() {
+    disconnect();
+    orchestrator.stopDiscovery(stopServer: true);
+  }
+
   @override
   void dispose() {
-    disconnect();
-    orchestrator.stopDiscovery();
+    cleanup();
     super.dispose();
   }
 }

@@ -1,8 +1,7 @@
-import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:wifi_ftp/core/utilities/fast_logger.dart';
+import 'package:fastshare/core/utilities/fast_logger.dart';
+import 'package:fastshare/core/repositories/transfer_queue_repository.dart';
 
 /// Fully immutable. copyWith is the only way to change fields.
 class TransferItem {
@@ -20,6 +19,9 @@ class TransferItem {
   final bool isTempFile;
   final int batchIndex;         // 1-indexed (e.g. 1)
   final int batchTotal;         // Total in session (e.g. 5)
+  final int retransmitCount;
+  final int reconnectCount;
+  final String? lastStallReason;
 
   const TransferItem({
     required this.id,
@@ -36,6 +38,9 @@ class TransferItem {
     this.isTempFile = false,
     this.batchIndex = 1,
     this.batchTotal = 1,
+    this.retransmitCount = 0,
+    this.reconnectCount = 0,
+    this.lastStallReason,
   });
 
   TransferItem copyWith({
@@ -53,6 +58,9 @@ class TransferItem {
     bool? isTempFile,
     int? batchIndex,
     int? batchTotal,
+    int? retransmitCount,
+    int? reconnectCount,
+    String? lastStallReason,
   }) {
     return TransferItem(
       id: id ?? this.id,
@@ -69,6 +77,9 @@ class TransferItem {
       isTempFile: isTempFile ?? this.isTempFile,
       batchIndex: batchIndex ?? this.batchIndex,
       batchTotal: batchTotal ?? this.batchTotal,
+      retransmitCount: retransmitCount ?? this.retransmitCount,
+      reconnectCount: reconnectCount ?? this.reconnectCount,
+      lastStallReason: lastStallReason ?? this.lastStallReason,
     );
   }
 
@@ -85,6 +96,9 @@ class TransferItem {
     'isCancelled': isCancelled,
     'batchIndex': batchIndex,
     'batchTotal': batchTotal,
+    'retransmitCount': retransmitCount,
+    'reconnectCount': reconnectCount,
+    'lastStallReason': lastStallReason,
   };
 
   factory TransferItem.fromJson(Map<String, dynamic> json) {
@@ -107,6 +121,9 @@ class TransferItem {
       isCancelled: json['isCancelled'] as bool? ?? false,
       batchIndex: json['batchIndex'] as int? ?? 1,
       batchTotal: json['batchTotal'] as int? ?? 1,
+      retransmitCount: json['retransmitCount'] as int? ?? 0,
+      reconnectCount: json['reconnectCount'] as int? ?? 0,
+      lastStallReason: json['lastStallReason'] as String?,
     );
   }
 
@@ -134,9 +151,11 @@ class TransferItem {
 }
 
 enum TransferDirection { sending, receiving }
-enum TransferItemStatus { waiting, transferring, paused, completed, failed }
+enum TransferItemStatus { waiting, transferring, stalled, recovering, paused, completed, failed }
 
 class TransferQueueNotifier extends Notifier<List<TransferItem>> {
+  ITransferQueueRepository get _repo => ref.read(transferQueueRepositoryProvider);
+
   @override
   List<TransferItem> build() {
     _loadQueue();
@@ -146,40 +165,65 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
   bool _loaded = false;
 
   List<TransferItem> get allSortedItems => [
-    ...state.where((i) => i.status == TransferItemStatus.transferring),
-    ...state.where((i) => i.status == TransferItemStatus.waiting || i.status == TransferItemStatus.paused),
+    ...state.where((i) =>
+        i.status == TransferItemStatus.transferring ||
+        i.status == TransferItemStatus.stalled ||
+        i.status == TransferItemStatus.recovering),
+    ...state.where((i) =>
+        i.status == TransferItemStatus.waiting ||
+        i.status == TransferItemStatus.paused),
     ...state.where((i) => i.status == TransferItemStatus.failed),
     ...state.where((i) => i.status == TransferItemStatus.completed),
   ];
 
-  bool get hasActiveTransfers => state.any((i) => i.status == TransferItemStatus.transferring);
+  bool get hasActiveTransfers => state.any((i) =>
+      i.status == TransferItemStatus.transferring ||
+      i.status == TransferItemStatus.stalled ||
+      i.status == TransferItemStatus.recovering);
 
   int get sendingCount => state.where((i) =>
     i.direction == TransferDirection.sending &&
-    (i.status == TransferItemStatus.transferring || i.status == TransferItemStatus.waiting)
+    (i.status == TransferItemStatus.transferring ||
+     i.status == TransferItemStatus.waiting ||
+     i.status == TransferItemStatus.stalled ||
+     i.status == TransferItemStatus.recovering)
   ).length;
 
   int get receivingCount => state.where((i) =>
     i.direction == TransferDirection.receiving &&
-    (i.status == TransferItemStatus.transferring || i.status == TransferItemStatus.waiting)
+    (i.status == TransferItemStatus.transferring ||
+     i.status == TransferItemStatus.waiting ||
+     i.status == TransferItemStatus.stalled ||
+     i.status == TransferItemStatus.recovering)
   ).length;
 
   int get activeSendingCount => state.where((i) =>
     i.direction == TransferDirection.sending &&
-    i.status == TransferItemStatus.transferring
+    (i.status == TransferItemStatus.transferring ||
+     i.status == TransferItemStatus.stalled ||
+     i.status == TransferItemStatus.recovering)
   ).length;
 
   int get activeReceivingCount => state.where((i) =>
     i.direction == TransferDirection.receiving &&
-    i.status == TransferItemStatus.transferring
+    (i.status == TransferItemStatus.transferring ||
+     i.status == TransferItemStatus.stalled ||
+     i.status == TransferItemStatus.recovering)
   ).length;
 
   double get totalSpeed => state
     .where((i) => i.status == TransferItemStatus.transferring)
     .fold(0.0, (sum, i) => sum + i.speedBytesPerSec);
 
+  TransferItem? getItem(String id) {
+    for (final item in state) {
+      if (item.id == id) return item;
+    }
+    return null;
+  }
+
   void addItem(TransferItem item) {
-    if (state.any((i) => i.id == item.id || (i.fileName == item.fileName && i.fileSize == item.fileSize && (i.status == TransferItemStatus.waiting || i.status == TransferItemStatus.transferring)))) {
+    if (state.any((i) => i.id == item.id || (i.fileName == item.fileName && i.fileSize == item.fileSize && (i.status == TransferItemStatus.waiting || i.status == TransferItemStatus.transferring || i.status == TransferItemStatus.stalled || i.status == TransferItemStatus.recovering)))) {
       FastLogger.info('Prevented duplicate active queue item: ${item.fileName}', category: 'QUEUE');
       return;
     }
@@ -189,7 +233,7 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
 
   void addItems(List<TransferItem> items) {
     final activeExisting = state
-        .where((i) => i.status == TransferItemStatus.waiting || i.status == TransferItemStatus.transferring)
+        .where((i) => i.status == TransferItemStatus.waiting || i.status == TransferItemStatus.transferring || i.status == TransferItemStatus.stalled || i.status == TransferItemStatus.recovering)
         .map((i) => '${i.fileName}_${i.fileSize}')
         .toSet();
     final newItems = items.where((i) => !activeExisting.contains('${i.fileName}_${i.fileSize}')).toList();
@@ -197,6 +241,8 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
     state = [...state, ...newItems];
     _saveQueue();
   }
+
+  int _lastProgressSaveMs = 0;
 
   void updateProgress(String id, double progress, double speed, int bytesTransferred) {
     state = [
@@ -206,13 +252,20 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
             progress: progress,
             speedBytesPerSec: speed,
             bytesTransferred: bytesTransferred,
-            status: item.status == TransferItemStatus.waiting
+            status: (item.status == TransferItemStatus.waiting ||
+                    item.status == TransferItemStatus.stalled ||
+                    item.status == TransferItemStatus.recovering)
                 ? TransferItemStatus.transferring
                 : item.status,
           )
         else
           item,
     ];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastProgressSaveMs >= 3000) {
+      _lastProgressSaveMs = now;
+      _saveQueue();
+    }
   }
 
   void updateItemStatus(String id, TransferItemStatus status, {File? localFile}) {
@@ -303,9 +356,7 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
           item.copyWith(
             isCancelled: false,
             isPaused: false,
-            progress: 0.0,
             speedBytesPerSec: 0.0,
-            bytesTransferred: 0,
             status: TransferItemStatus.waiting,
           )
         else
@@ -327,27 +378,9 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
   Future<void> _loadQueue() async {
     if (_loaded) return;
     try {
-      final file = await _getQueueFile();
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        final list = jsonDecode(content) as List;
-        final List<TransferItem> loaded = [];
-        for (final e in list) {
-          if (e is Map<String, dynamic>) {
-            try {
-              final item = TransferItem.fromJson(e);
-              // Convert active transfers from dead process to waiting/failed for resume
-              if (item.status == TransferItemStatus.transferring) {
-                loaded.add(item.copyWith(status: TransferItemStatus.waiting));
-              } else {
-                loaded.add(item);
-              }
-            } catch (_) {}
-          }
-        }
-        state = loaded;
-        FastLogger.info('Loaded ${state.length} persistent queue items', category: 'QUEUE');
-      }
+      final loaded = await _repo.loadQueue();
+      state = loaded;
+      FastLogger.info('Loaded ${state.length} persistent queue items', category: 'QUEUE');
       _loaded = true;
     } catch (e) {
       FastLogger.error('Failed to load queue: $e', category: 'QUEUE');
@@ -362,25 +395,9 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
 
   Future<void> _saveQueue() async {
     try {
-      final file = await _getQueueFile();
-      final jsonStr = jsonEncode(state.map((i) => i.toJson()).toList());
-      await file.writeAsString(jsonStr);
+      await _repo.saveQueue(state);
     } catch (e) {
       FastLogger.error('Failed to save queue: $e', category: 'QUEUE');
     }
-  }
-
-  Future<File> _getQueueFile() async {
-    String basePath;
-    if (Platform.isWindows) {
-      final userDir = Platform.environment['USERPROFILE'] ?? 'C:\\Users\\Public';
-      basePath = '$userDir\\.fastshare';
-    } else {
-      final dir = await getApplicationDocumentsDirectory();
-      basePath = '${dir.path}/.fastshare';
-    }
-    final directory = Directory(basePath);
-    if (!await directory.exists()) await directory.create(recursive: true);
-    return File('$basePath${Platform.pathSeparator}transfer_queue.json');
   }
 }

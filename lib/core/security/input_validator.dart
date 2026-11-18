@@ -28,7 +28,8 @@ class InputValidator {
       final allowedTypes = {
         'DISCONNECT', 'PAUSE_TRANSFER', 'RESUME_TRANSFER', 
         'CANCEL_TRANSFER', 'SESSION_FILES', 'PING', 'PONG',
-        'HELLO_PC', 'OK', 'REJECTED', 'START_FROM', 'OFFER_FILE', 'CHUNK'
+        'HELLO_PC', 'OK', 'REJECTED', 'START_FROM', 'OFFER_FILE', 'CHUNK',
+        'REQUEST_RETRY', 'RETRY_TRANSFER', 'FILE_ACK', 'FILE_ERR'
       };
       if (!allowedTypes.contains(type)) {
         return null; // Reject unknown message types
@@ -60,6 +61,10 @@ class InputValidator {
           return _validateHelloPc(json);
         case 'OK':
           return _validateOk(json);
+        case 'FILE_ACK':
+          return _validateFileAck(json);
+        case 'FILE_ERR':
+          return _validateFileErr(json);
       }
 
       return json; // Valid message
@@ -103,7 +108,7 @@ class InputValidator {
     if (id == null || id is! String || id.length > _maxFieldLength) return null;
     if (name == null || name is! String || name.length > _maxFileNameLength) return null;
     if (size == null || size is! int || size < 0 || size > _maxFileSize) return null;
-    if (chunks == null || chunks is! int || chunks < 1 || chunks > 1000000) return null;
+    if (chunks == null || chunks is! int || (size == 0 ? chunks < 0 : chunks < 1) || chunks > 1000000) return null;
     if (batchIndex == null || batchIndex is! int || batchIndex < 1) return null;
     if (batchTotal == null || batchTotal is! int || batchTotal < 1 || batchTotal > _maxBatchTotal) return null;
     if (chunkSize != null && (chunkSize is! int || chunkSize < 1024 || chunkSize > 64 * 1024 * 1024)) return null;
@@ -165,10 +170,27 @@ class InputValidator {
     return json;
   }
 
+  static Map<String, dynamic>? _validateFileAck(Map<String, dynamic> json) {
+    final id = json['id'];
+    final ok = json['ok'];
+    if (id == null || id is! String || id.length > _maxFieldLength) return null;
+    if (ok == null || ok is! bool) return null;
+    return json;
+  }
+
+  static Map<String, dynamic>? _validateFileErr(Map<String, dynamic> json) {
+    final id = json['id'];
+    if (id == null || id is! String || id.length > _maxFieldLength) return null;
+    return json;
+  }
+
   /// Sanitize filename to prevent path traversal
   static String sanitizeFileName(String fileName) {
-    // Remove path traversal sequences
-    var sanitized = fileName.replaceAll(RegExp(r'[\.\.][/\\]'), '');
+    // Strip path traversal sequences recursively
+    var sanitized = fileName;
+    while (sanitized.contains('..')) {
+      sanitized = sanitized.replaceAll('..', '');
+    }
     sanitized = sanitized.replaceAll(RegExp(r'[/\\]'), '_');
     // Remove control characters
     sanitized = sanitized.replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '');

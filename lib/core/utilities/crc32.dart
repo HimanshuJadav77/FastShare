@@ -21,9 +21,19 @@ class Crc32 {
 
   static int compute(List<int> bytes) {
     int crc = 0xFFFFFFFF;
-    for (int i = 0; i < bytes.length; i++) {
-      final index = (crc ^ bytes[i]) & 0xFF;
-      crc = _table[index] ^ (crc >>> 1);
+    if (bytes is Uint8List) {
+      final u8 = bytes;
+      final len = u8.length;
+      for (int i = 0; i < len; i++) {
+        final index = (crc ^ u8[i]) & 0xFF;
+        crc = _table[index] ^ (crc >>> 1);
+      }
+    } else {
+      final len = bytes.length;
+      for (int i = 0; i < len; i++) {
+        final index = (crc ^ bytes[i]) & 0xFF;
+        crc = _table[index] ^ (crc >>> 1);
+      }
     }
     return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
   }

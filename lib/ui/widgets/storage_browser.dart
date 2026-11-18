@@ -1,8 +1,8 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
-import 'package:wifi_ftp/ui/theme/app_theme.dart';
-import 'package:wifi_ftp/ui/theme/app_animations.dart';
+import 'package:fastshare/ui/theme/app_theme.dart';
+import 'package:fastshare/ui/theme/app_animations.dart';
 
 /// Full-screen bottom sheet for picking files from internal storage on Android.
 /// Shows a drag handle, breadcrumb path chips, file/folder grid, and a
@@ -149,7 +149,7 @@ class _StorageBrowserState extends State<StorageBrowser> {
                       ),
                       if (_selectedPaths.isNotEmpty)
                         Text(
-                          '${_selectedPaths.length} selected',
+                          '${_selectedPaths.length} Selected',
                           style: TextStyle(
                             fontSize: 12,
                             color: Theme.of(context).primaryColor,
@@ -287,7 +287,7 @@ class _StorageBrowserState extends State<StorageBrowser> {
                             ),
                             const SizedBox(height: 16),
                             Text(
-                              'Folder is empty',
+                              'Folder Empty',
                               style: TextStyle(
                                 color: ext.textMuted,
                                 fontWeight: FontWeight.w600,
@@ -517,7 +517,10 @@ class _FileRow extends StatelessWidget {
                   color: Theme.of(context).primaryColor, size: 22)
             else if (isDir)
               Icon(Icons.chevron_right_rounded,
-                  color: ext.textMuted.withValues(alpha: 0.4), size: 20),
+                  color: ext.textMuted.withValues(alpha: 0.4), size: 20)
+            else
+              Icon(Icons.radio_button_unchecked_rounded,
+                  color: ext.textMuted.withValues(alpha: 0.35), size: 20),
           ],
         ),
       ),

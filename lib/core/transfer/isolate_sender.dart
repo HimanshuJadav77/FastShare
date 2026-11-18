@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
-import 'package:wifi_ftp/core/utilities/crc32.dart';
+import 'package:fastshare/core/utilities/crc32.dart';
+import 'package:fastshare/core/utilities/fast_logger.dart';
 
 class SenderCmd {
   static const String pause = 'PAUSE';
@@ -37,7 +37,7 @@ class SenderIsolateArgs {
     required this.fileSize,
     required this.chunkSize,
     required this.parallelStreams,
-    this.flushInterval = 1 * 1024 * 1024,
+    this.flushInterval = 16 * 1024 * 1024,
     this.resumeFromChunk = 0,
     this.batchIndex = 1,
     this.batchTotal = 1,
@@ -52,6 +52,7 @@ class SenderTelemetry {
   final bool isDone;
   final bool isError;
   final bool isPaused;
+  final String phase;
 
   const SenderTelemetry({
     required this.fileId,
@@ -60,6 +61,7 @@ class SenderTelemetry {
     this.isDone = false,
     this.isError = false,
     this.isPaused = false,
+    this.phase = 'transferring',
   });
 }
 
@@ -68,25 +70,24 @@ List<int> _buildChunkHeader(String fileId, int index, int size, int crc32, Strin
   return json.codeUnits;
 }
 
-void _log(String msg) {
-  // Debug logging for sender flow
-  // print('[SENDER] $msg');
-}
-
 class _SocketFlowControl {
   final Socket socket;
+  bool isDead = false;
 
-  _SocketFlowControl(this.socket);
+  _SocketFlowControl(this.socket) {
+    socket.done.catchError((_) {
+      isDead = true;
+    });
+  }
 
-  Future<void> write(List<int> data) async {
+  void write(List<int> data) {
+    if (isDead) throw const SocketException('Socket is dead');
     socket.add(data);
-    // NOTE: no per-write flush here. The sender loop performs a REAL
-    // socket.flush() every `flushInterval` bytes, which both applies
-    // TCP backpressure and keeps memory bounded on multi-GB files.
   }
 
   Future<void> flush() async {
-    try { await socket.flush(); } catch (_) {}
+    if (isDead) throw const SocketException('Socket is dead');
+    await socket.flush();
   }
 }
 
@@ -98,19 +99,46 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   bool isPaused = false;
   bool isCancelled = false;
 
+  final sockets = <Socket>[];
+  RandomAccessFile? raf;
+  int bytesDone = 0;
+
   cmdPort.listen((msg) {
-    if (msg == SenderCmd.pause) isPaused = true;
-    if (msg == SenderCmd.resume) isPaused = false;
+    if (msg == SenderCmd.pause) {
+      isPaused = true;
+      args.replyPort.send(SenderTelemetry(
+        fileId: args.fileId,
+        bytesDone: bytesDone,
+        speedBps: 0,
+        isPaused: true,
+      ));
+    }
+    if (msg == SenderCmd.resume) {
+      isPaused = false;
+      args.replyPort.send(SenderTelemetry(
+        fileId: args.fileId,
+        bytesDone: bytesDone,
+        speedBps: 0,
+        isPaused: false,
+      ));
+    }
     if (msg == SenderCmd.cancel) {
       isCancelled = true;
+      for (final s in List<Socket>.from(sockets)) {
+        try { s.destroy(); } catch (_) {}
+      }
+      try { raf?.closeSync(); } catch (_) {}
       cmdPort.close();
       Isolate.current.kill(priority: Isolate.immediate);
     }
   });
 
-  int bytesDone = 0;
-
-  void sendError() {
+  void sendError([String? reason]) {
+    FastLogger.error('Sender error for "${args.fileName}": ${reason ?? "unknown"}', category: 'SENDER');
+    for (final s in List<Socket>.from(sockets)) {
+      try { s.destroy(); } catch (_) {}
+    }
+    try { raf?.closeSync(); } catch (_) {}
     args.replyPort.send(SenderTelemetry(
       fileId: args.fileId, bytesDone: bytesDone, speedBps: 0, isError: true,
     ));
@@ -123,11 +151,56 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   try {
     controlSocket = await Socket.connect(
       args.peerIp, args.dataPort,
-      timeout: const Duration(seconds: 5),
+      timeout: const Duration(seconds: 8),
     );
     controlSocket.setOption(SocketOption.tcpNoDelay, true);
     controlSocket.done.catchError((_) {});
-  } catch (_) { sendError(); return; }
+  } catch (e) {
+    sendError('Socket.connect to ${args.peerIp}:${args.dataPort} failed: $e');
+    return;
+  }
+
+  final startFromCompleter = Completer<int>();
+  final ackCompleter = Completer<bool>();
+  final ctrlLineBuf = StringBuffer();
+
+  final controlSub = controlSocket.listen(
+    (data) {
+      ctrlLineBuf.write(String.fromCharCodes(data));
+      var s = ctrlLineBuf.toString();
+      var nl = s.indexOf('\n');
+      while (nl != -1) {
+        final line = s.substring(0, nl).trim();
+        if (line.isNotEmpty) {
+          try {
+            final json = jsonDecode(line) as Map<String, dynamic>;
+            final type = json['type'] as String?;
+            if (type == 'START_FROM' && !startFromCompleter.isCompleted) {
+              startFromCompleter.complete((json['index'] as num).toInt());
+            } else if (type == 'FILE_ACK' && json['id'] == args.fileId && !ackCompleter.isCompleted) {
+              ackCompleter.complete(json['ok'] == true);
+            } else if (type == 'FILE_ERR' && json['id'] == args.fileId) {
+              if (!startFromCompleter.isCompleted) startFromCompleter.completeError('Receiver file error: ${json['reason']}');
+              if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+            }
+          } catch (_) {}
+        }
+        s = s.substring(nl + 1);
+        nl = s.indexOf('\n');
+      }
+      ctrlLineBuf.clear();
+      ctrlLineBuf.write(s);
+    },
+    onError: (e) {
+      if (!startFromCompleter.isCompleted) startFromCompleter.completeError(e);
+      if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+    },
+    onDone: () {
+      if (!startFromCompleter.isCompleted) startFromCompleter.completeError('Socket closed');
+      if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+    },
+    cancelOnError: false,
+  );
 
   final totalChunks = (args.fileSize / args.chunkSize).ceil();
 
@@ -146,50 +219,34 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
       })}\n',
     );
     await controlSocket.flush();
-  } catch (_) {
-    sendError();
+  } catch (e) {
+    await controlSub.cancel();
+    sendError('Writing OFFER_FILE to controlSocket failed: $e');
     return;
   }
 
   // ── 2. Wait for START_FROM ──
   int startIndex = args.resumeFromChunk;
   try {
-    final completer = Completer<int>();
-    final lineBuf = StringBuffer();
-    final sub = controlSocket.listen((data) {
-      lineBuf.write(String.fromCharCodes(data));
-      final s = lineBuf.toString();
-      final nl = s.indexOf('\n');
-      if (nl != -1 && !completer.isCompleted) {
-        try {
-          final json = jsonDecode(s.substring(0, nl)) as Map<String, dynamic>;
-          if (json['type'] == 'START_FROM') {
-            completer.complete((json['index'] as num).toInt());
-          }
-        } catch (_) {}
-      }
-    });
-    // Increase timeout to 30 seconds for slow storage/file creation
-    startIndex = await completer.future.timeout(const Duration(seconds: 30));
-    await sub.cancel();
-    _log('Received START_FROM at index $startIndex');
+    startIndex = await startFromCompleter.future.timeout(const Duration(seconds: 30));
+    FastLogger.info('Received START_FROM at index $startIndex for ${args.fileName}', category: 'SENDER');
   } catch (e) {
-    _log('START_FROM timeout/error: $e');
-    sendError();
+    await controlSub.cancel();
+    sendError('Waiting for START_FROM timed out or failed: $e');
     try { controlSocket.destroy(); } catch (_) {}
     return;
   }
 
-  // ── 3. Open parallel data sockets with flow control ──
+  // ── 3. Open parallel data sockets ──
   final socketControllers = <_SocketFlowControl>[];
-  final sockets = <Socket>[controlSocket];
+  sockets.add(controlSocket);
   socketControllers.add(_SocketFlowControl(controlSocket));
 
   for (int i = 1; i < args.parallelStreams; i++) {
     try {
       final s = await Socket.connect(
         args.peerIp, args.dataPort,
-        timeout: const Duration(seconds: 3),
+        timeout: const Duration(seconds: 4),
       );
       s.setOption(SocketOption.tcpNoDelay, true);
       s.done.catchError((_) {});
@@ -199,12 +256,13 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   }
 
   // ── 4. Open file ──
-  RandomAccessFile raf;
+  final RandomAccessFile fileRaf;
   try {
-    raf = await File(args.filePath).open(mode: FileMode.read);
-    if (startIndex > 0) await raf.setPosition(startIndex * args.chunkSize);
-  } catch (_) {
-    sendError();
+    fileRaf = await File(args.filePath).open(mode: FileMode.read);
+    raf = fileRaf;
+    if (startIndex > 0) await fileRaf.setPosition(startIndex * args.chunkSize);
+  } catch (e) {
+    sendError('Opening source file failed for "${args.filePath}": $e');
     for (final s in sockets) { try { s.destroy(); } catch (_) {} }
     return;
   }
@@ -213,7 +271,6 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   bytesDone = startIndex * args.chunkSize;
   int socketIdx = 0;
 
-  // Use adaptive flush interval
   final flushEveryBytes = args.flushInterval;
   int bytesSinceFlush = 0;
   final window = <(int, int)>[];
@@ -228,71 +285,97 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
     final remaining = args.fileSize - bytesDone;
     final currentSize = remaining < args.chunkSize ? remaining : args.chunkSize;
 
-    // ── Seek explicitly before every read ──
-    // raf.read() advances the cursor, so if a previous write attempt failed
-    // we must NOT assume the cursor is still aligned with chunkIndex.
+    // Seek explicitly before every read
     try {
-      await raf.setPosition(chunkIndex * args.chunkSize);
-    } catch (_) {
-      sendError(); for (final s in sockets) { try { s.destroy(); } catch (_) {} } await raf.close(); return;
-    }
-    final chunkData = await raf.read(currentSize);
-    if (chunkData.length != currentSize) {
-      // Short read (e.g., file changed on disk) — abort rather than corrupt.
-      sendError(); for (final s in sockets) { try { s.destroy(); } catch (_) {} } await raf.close(); return;
+      await fileRaf.setPosition(chunkIndex * args.chunkSize);
+    } catch (e) {
+      sendError('Seek to chunk $chunkIndex failed: $e');
+      for (final s in sockets) { try { s.destroy(); } catch (_) {} }
+      await fileRaf.close();
+      return;
     }
 
-    // Compute CRC32 synchronously in this background isolate
+    final chunkData = await fileRaf.read(currentSize);
+    if (chunkData.length != currentSize) {
+      sendError('Short read: read ${chunkData.length} B, expected $currentSize B');
+      for (final s in sockets) { try { s.destroy(); } catch (_) {} }
+      await fileRaf.close();
+      return;
+    }
+
     final crc32Value = Crc32.compute(chunkData);
 
-    // Try sockets in turn until the chunk is accepted. Never skip a chunk,
-    // and never advance past it until it was actually written somewhere.
     bool chunkSent = false;
     while (!chunkSent && sockets.isNotEmpty) {
       final idx = socketIdx % sockets.length;
       final controller = socketControllers[idx];
 
-      try {
-        // Build a single buffer: header + payload, then write once so the
-        // header can never be split from its payload by a TCP boundary.
-        final header = _buildChunkHeader(args.fileId, chunkIndex, chunkData.length, crc32Value, args.sessionToken);
-        final combined = Uint8List(header.length + chunkData.length)
-          ..setRange(0, header.length, header)
-          ..setRange(header.length, header.length + chunkData.length, chunkData);
-        await controller.write(combined);
-        chunkSent = true;
-        socketIdx = idx + 1;
-      } catch (_) {
-        // Socket is dead — retire it and retry the SAME chunk on the next one.
+      if (controller.isDead) {
         sockets.removeAt(idx);
         socketControllers.removeAt(idx);
-        // clamp socketIdx into the (shrunken) range for the next attempt
+        if (sockets.isNotEmpty) socketIdx = socketIdx % sockets.length;
+        continue;
+      }
+
+      try {
+        final header = _buildChunkHeader(args.fileId, chunkIndex, chunkData.length, crc32Value, args.sessionToken);
+        controller.write(header);
+        controller.write(chunkData);
+        chunkSent = true;
+        socketIdx = (idx + 1) % sockets.length;
+      } catch (_) {
+        controller.isDead = true;
+        try { controller.socket.destroy(); } catch (_) {}
+        sockets.removeAt(idx);
+        socketControllers.removeAt(idx);
         if (sockets.isNotEmpty) socketIdx = socketIdx % sockets.length;
       }
     }
 
-    if (!chunkSent) {
-      // Every socket failed — the chunk was never transmitted. Abort cleanly
-      // instead of silently declaring the file "done" with a hole in it.
-      sendError(); for (final s in sockets) { try { s.destroy(); } catch (_) {} } await raf.close(); return;
+    if (!chunkSent || sockets.isEmpty) {
+      sendError('All data sockets failed sending chunk $chunkIndex');
+      for (final s in sockets) { try { s.destroy(); } catch (_) {} }
+      await fileRaf.close();
+      return;
     }
 
     bytesDone += chunkData.length;
     bytesSinceFlush += chunkData.length;
     chunkIndex++;
 
-    // ── REAL periodic flush ──
-    // Applies TCP backpressure, keeps memory bounded, and (unlike the old
-    // no-op drain()) actually pushes buffered bytes onto the wire.
+    // Bounded periodic flush: pushes bytes onto the wire and applies natural TCP backpressure
     if (bytesSinceFlush >= flushEveryBytes) {
-      for (final c in socketControllers) {
-        await c.flush();
+      final flushFutures = <Future<void>>[];
+      for (final c in List<_SocketFlowControl>.from(socketControllers)) {
+        if (!c.isDead) {
+          flushFutures.add(
+            c.flush().timeout(const Duration(seconds: 30)).catchError((e) {
+              c.isDead = true;
+              try { c.socket.destroy(); } catch (_) {}
+            }),
+          );
+        }
+      }
+      await Future.wait(flushFutures);
+
+      for (int cIdx = socketControllers.length - 1; cIdx >= 0; cIdx--) {
+        if (socketControllers[cIdx].isDead) {
+          socketControllers.removeAt(cIdx);
+          sockets.removeAt(cIdx);
+        }
+      }
+      if (sockets.isNotEmpty) socketIdx = socketIdx % sockets.length;
+
+      if (sockets.isEmpty) {
+        sendError('All data sockets died during flush at chunk $chunkIndex');
+        await fileRaf.close();
+        return;
       }
       bytesSinceFlush = 0;
     }
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (nowMs - lastTelemetryMs >= 300) {
+    if (nowMs - lastTelemetryMs >= 250) {
       window.add((nowMs, bytesDone));
       final cutoff = nowMs - 2000;
       while (window.isNotEmpty && window.first.$1 < cutoff) {
@@ -305,60 +388,48 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
         if (dMs > 0) speedBps = dBytes * 1000 / dMs;
       }
       args.replyPort.send(SenderTelemetry(
-        fileId: args.fileId, bytesDone: bytesDone, speedBps: speedBps,
+        fileId: args.fileId,
+        bytesDone: bytesDone,
+        speedBps: speedBps,
+        phase: 'transferring',
       ));
       lastTelemetryMs = nowMs;
     }
   }
 
-  // Final real flush of every socket, then close all data sockets but KEEP
-  // the control socket open so the receiver can send its completion ACK.
-  // (Compare by identity — the control socket may no longer be sockets[0]
-  // if dead sockets were removed from the list during the retry loop.)
-  for (final s in List<Socket>.from(sockets)) {
-    if (identical(s, controlSocket)) continue;
-    try { await s.flush(); } catch (_) {}
-    try { await s.close(); } catch (_) {}
-  }
-  try { await controlSocket.flush(); } catch (_) {}
-  await raf.close();
+  // Final flush of active data sockets
+  final finalFlushes = socketControllers.map(
+    (c) => c.flush().timeout(const Duration(seconds: 30)).catchError((_) {}),
+  );
+  await Future.wait(finalFlushes);
+  try { await fileRaf.close(); } catch (_) {}
+
+  // Acknowledging phase: wait for receiver to verify file integrity on disk
+  args.replyPort.send(SenderTelemetry(
+    fileId: args.fileId,
+    bytesDone: args.fileSize > 0 ? (args.fileSize - 1) : 0,
+    speedBps: 0,
+    phase: 'acknowledging',
+  ));
 
   bool ackOk = false;
   if (!isCancelled) {
-    // ── Wait for the receiver's FILE_ACK ──
-    // The receiver verifies total bytes written == declared size and only
-    // then replies {"type":"FILE_ACK","id":...,"ok":true/false}. The sender
-    // must never declare success without this confirmation.
+    // Wait for the receiver's FILE_ACK on the persistent control listener
+    final ackTimeoutSec = (60 + (args.fileSize ~/ (20 * 1024 * 1024))).clamp(60, 300);
     try {
-      final ackCompleter = Completer<bool>();
-      final lineBuf = StringBuffer();
-      final ackSub = controlSocket.listen((data) {
-        lineBuf.write(String.fromCharCodes(data));
-        final s = lineBuf.toString();
-        var nl = s.indexOf('\n');
-        while (nl != -1 && !ackCompleter.isCompleted) {
-          final line = s.substring(0, nl);
-          try {
-            final json = jsonDecode(line) as Map<String, dynamic>;
-            if (json['type'] == 'FILE_ACK' && json['id'] == args.fileId) {
-              ackCompleter.complete(json['ok'] == true);
-            }
-          } catch (_) {}
-          lineBuf.clear();
-          nl = -1;
-        }
-      });
-      // Generous timeout: receiver still has to flush/close a huge file.
       ackOk = await ackCompleter.future.timeout(
-        const Duration(seconds: 60),
+        Duration(seconds: ackTimeoutSec),
         onTimeout: () => false,
       );
-      await ackSub.cancel();
     } catch (_) {
       ackOk = false;
     }
+    await controlSub.cancel();
   }
-  try { controlSocket.destroy(); } catch (_) {}
+
+  for (final s in List<Socket>.from(sockets)) {
+    try { s.destroy(); } catch (_) {}
+  }
 
   if (!isCancelled) {
     if (ackOk) {
@@ -369,30 +440,9 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
         isDone: true,
       ));
     } else {
-      sendError();
+      sendError('FILE_ACK timed out or rejected by receiver');
       return;
     }
   }
   cmdPort.close();
-}
-
-/// CRC32 worker isolate - computes CRC32 off the main isolate thread
-@pragma('vm:entry-point')
-void _crcWorker(SendPort replyPort) {
-  final port = ReceivePort();
-  replyPort.send(port.sendPort);
-
-  port.listen((msg) {
-    if (msg is Map && msg['exit'] == true) {
-      port.close();
-      Isolate.current.kill(priority: Isolate.immediate);
-      return;
-    }
-    if (msg is Map && msg['data'] is List<int>) {
-      final data = msg['data'] as List<int>;
-      final reply = msg['reply'] as SendPort;
-      final crc32Value = Crc32.compute(data);
-      reply.send({'crc32': crc32Value});
-    }
-  });
 }

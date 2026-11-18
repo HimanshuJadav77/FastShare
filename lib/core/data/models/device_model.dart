@@ -39,4 +39,22 @@ class DeviceModel {
       'capabilities': capabilities,
     };
   }
+
+  DeviceModel copyWith({
+    String? deviceId,
+    String? deviceName,
+    String? deviceType,
+    String? ip,
+    int? port,
+    List<String>? capabilities,
+  }) {
+    return DeviceModel(
+      deviceId: deviceId ?? this.deviceId,
+      deviceName: deviceName ?? this.deviceName,
+      deviceType: deviceType ?? this.deviceType,
+      ip: ip ?? this.ip,
+      port: port ?? this.port,
+      capabilities: capabilities ?? this.capabilities,
+    );
+  }
 }

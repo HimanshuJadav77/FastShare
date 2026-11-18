@@ -3,10 +3,11 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:wifi_ftp/core/networking/app_connection.dart';
-import 'package:wifi_ftp/core/providers.dart';
-import 'package:wifi_ftp/core/transfer/transfer_queue.dart';
-import 'package:wifi_ftp/main.dart';
+import 'package:fastshare/core/networking/app_connection.dart';
+import 'package:fastshare/core/providers.dart';
+import 'package:fastshare/core/transfer/transfer_queue.dart';
+import 'package:fastshare/core/services/service_registry.dart';
+import 'package:fastshare/ui/adaptive/adaptive_scaffold.dart';
 
 class BackgroundService {
   static final BackgroundService _instance = BackgroundService._internal();
@@ -15,20 +16,18 @@ class BackgroundService {
 
   final FlutterLocalNotificationsPlugin _notificationsPlugin = FlutterLocalNotificationsPlugin();
   bool _isInitialized = false;
-
   bool showProgressEnabled = true;
 
   static const int connectionNotifId = 777;
   static const int transferNotifId = 888;
 
-  // Notification batching
+  // Notification throttle: 500ms max update frequency to prevent notification manager throttling
   Timer? _batchTimer;
-  final Duration _batchInterval = const Duration(seconds: 1);
+  final Duration _batchInterval = const Duration(milliseconds: 500);
   _TransferProgressBatch? _pendingBatch;
 
   Future<void> init() async {
-    if (_isInitialized) return;
-    if (!Platform.isAndroid) return;
+    if (_isInitialized || !Platform.isAndroid) return;
 
     await FlutterForegroundTask.requestNotificationPermission();
 
@@ -54,7 +53,7 @@ class BackgroundService {
 
     const AndroidInitializationSettings initAndroid = AndroidInitializationSettings('@mipmap/ic_launcher');
     const InitializationSettings initSettings = InitializationSettings(android: initAndroid);
-    
+
     await _notificationsPlugin.initialize(
       settings: initSettings,
       onDidReceiveNotificationResponse: (details) async {
@@ -63,27 +62,18 @@ class BackgroundService {
 
         if (details.actionId == 'disconnect') {
           conn.disconnect();
+          ServiceRegistry.read(navigationIndexProvider.notifier).setIndex(0);
         } else {
-          if (conn.isConnected && ctx != null) {
-            Navigator.pushNamed(ctx, '/dashboard');
-            // Ensure persistent notification remains active after tap
-            if (conn.connectedDevice != null) {
-              showConnectedNotification(conn.connectedDevice!.deviceName);
-            }
-          } else {
-            // App was closed or session ended — clear zombie notification & return to home
-            await _notificationsPlugin.cancel(id: connectionNotifId);
-            await FlutterForegroundTask.stopService();
-            final freshCtx = AppConnection.navigatorKey?.currentContext;
-            if (freshCtx != null && freshCtx.mounted) {
-              Navigator.pushNamed(freshCtx, '/home');
-            }
+          ServiceRegistry.read(navigationIndexProvider.notifier).setIndex(2);
+          if (ctx != null) {
+            try {
+              Navigator.popUntil(ctx, (route) => route.isFirst);
+            } catch (_) {}
           }
         }
       },
     );
 
-    // If app re-opened without an active connection, clean up leftover notifications from dead process
     if (!AppConnection().isConnected) {
       await _notificationsPlugin.cancel(id: connectionNotifId);
       await FlutterForegroundTask.stopService();
@@ -99,7 +89,7 @@ class BackgroundService {
       await FlutterForegroundTask.startService(
         serviceId: connectionNotifId,
         notificationTitle: 'Connected to $deviceName',
-        notificationText: 'Tap to view transfer dashboard',
+        notificationText: 'FastShare session active • Tap to view dashboard',
       );
 
       await _notificationsPlugin.show(
@@ -117,16 +107,8 @@ class BackgroundService {
             onlyAlertOnce: true,
             autoCancel: false,
             actions: [
-              AndroidNotificationAction(
-                'open_dashboard',
-                'View Transfer',
-                showsUserInterface: true,
-              ),
-              AndroidNotificationAction(
-                'disconnect',
-                'Disconnect',
-                showsUserInterface: true,
-              ),
+              AndroidNotificationAction('open_dashboard', 'View Transfer', showsUserInterface: true),
+              AndroidNotificationAction('disconnect', 'Disconnect', showsUserInterface: true),
             ],
           ),
         ),
@@ -134,11 +116,18 @@ class BackgroundService {
     } catch (_) {}
   }
 
-  Future<void> startBackgroundTransfer(String fileName, {int fileIndex = 1, int totalFiles = 1, int initialProgress = 0, int initialMax = 100}) async {
+  Future<void> startBackgroundTransfer(
+    String fileName, {
+    int fileIndex = 1,
+    int totalFiles = 1,
+    int initialProgress = 0,
+    int initialMax = 100,
+  }) async {
     if (!Platform.isAndroid) return;
     final shortName = _truncateName(fileName);
-    final title = 'FastShare — Transferring ($fileIndex of $totalFiles)';
+    final title = 'FastShare — ($fileIndex of $totalFiles)';
     final pct = initialMax > 0 ? (initialProgress / initialMax * 100).toStringAsFixed(1) : '0.0';
+
     try {
       await FlutterForegroundTask.startService(
         serviceId: transferNotifId,
@@ -151,6 +140,7 @@ class BackgroundService {
         maxProgress: initialMax,
         fileIndex: fileIndex,
         totalFiles: totalFiles,
+        speedBps: 0,
       );
     } catch (_) {}
   }
@@ -161,6 +151,7 @@ class BackgroundService {
     required int totalBytes,
     required int fileIndex,
     required int totalFiles,
+    double speedBps = 0,
   }) async {
     if (!Platform.isAndroid) return;
     _scheduleProgressNotification(
@@ -169,6 +160,7 @@ class BackgroundService {
       maxProgress: totalBytes,
       fileIndex: fileIndex,
       totalFiles: totalFiles,
+      speedBps: speedBps,
     );
   }
 
@@ -178,6 +170,7 @@ class BackgroundService {
     required int maxProgress,
     required int fileIndex,
     required int totalFiles,
+    required double speedBps,
   }) {
     if (!showProgressEnabled) return;
 
@@ -187,10 +180,10 @@ class BackgroundService {
       maxProgress: maxProgress,
       fileIndex: fileIndex,
       totalFiles: totalFiles,
+      speedBps: speedBps,
       timestamp: DateTime.now(),
     );
 
-    // Start batch timer if not already running
     _batchTimer ??= Timer.periodic(_batchInterval, (_) => _flushBatch());
   }
 
@@ -209,12 +202,13 @@ class BackgroundService {
       maxProgress: batch.maxProgress,
       fileIndex: batch.fileIndex,
       totalFiles: batch.totalFiles,
+      speedBps: batch.speedBps,
     );
   }
 
   String _truncateName(String name) {
-    if (name.length <= 10) return name;
-    return '${name.substring(0, 10)}…';
+    if (name.length <= 16) return name;
+    return '${name.substring(0, 14)}…';
   }
 
   void _showProgressNotification({
@@ -223,28 +217,28 @@ class BackgroundService {
     required int maxProgress,
     required int fileIndex,
     required int totalFiles,
+    required double speedBps,
   }) {
     if (!showProgressEnabled) return;
 
     final pct = maxProgress > 0 ? (progress / maxProgress * 100).toStringAsFixed(1) : '0.0';
     final shortName = _truncateName(fileName);
-    final collapsedBody = '$fileIndex of $totalFiles files • $shortName ($pct%)';
-    
-    final queue = appProviderContainer.read(transferQueueProvider);
-    final waiting = queue.where((i) => i.status == TransferItemStatus.waiting).toList();
-    String expandedBody = '$fileName\n$pct% complete  •  ${_formatBytes(progress)} of ${_formatBytes(maxProgress)}';
-    
-    if (waiting.isNotEmpty) {
-      final names = waiting.take(3).map((i) => '• ${i.fileName}').join('\n');
-      expandedBody += '\n\nUpcoming:\n$names';
-      if (waiting.length > 3) expandedBody += '\n...and ${waiting.length - 3} more';
-    }
+
+    // CRITICAL FIX: Normalize progress to 0 .. 1000 to prevent 32-bit integer overflow on >2.14GB files
+    const int normalizedMax = 1000;
+    final int normalizedProgress = maxProgress > 0
+        ? ((progress / maxProgress) * normalizedMax).clamp(0, normalizedMax).toInt()
+        : 0;
+
+    final speedStr = speedBps > 0 ? ' • ${_formatSpeed(speedBps)}' : '';
+    final title = 'FastShare • $pct%$speedStr';
+    final body = 'File $fileIndex of $totalFiles • $shortName • ${_formatBytes(progress)} / ${_formatBytes(maxProgress)}';
 
     try {
       _notificationsPlugin.show(
         id: transferNotifId,
-        title: 'FastShare — Transferring ($fileIndex of $totalFiles)',
-        body: collapsedBody,
+        title: title,
+        body: body,
         notificationDetails: NotificationDetails(
           android: AndroidNotificationDetails(
             'fastshare_transfer_channel',
@@ -253,20 +247,24 @@ class BackgroundService {
             importance: Importance.low,
             priority: Priority.low,
             showProgress: true,
-            maxProgress: maxProgress > 0 ? maxProgress : 100,
-            progress: progress.clamp(0, maxProgress > 0 ? maxProgress : 100),
+            maxProgress: normalizedMax,
+            progress: normalizedProgress,
             indeterminate: false,
             ongoing: true,
             onlyAlertOnce: true,
-            styleInformation: BigTextStyleInformation(
-              expandedBody,
-              contentTitle: 'FastShare — Transferring ($fileIndex of $totalFiles)',
-              summaryText: collapsedBody,
-            ),
           ),
         ),
       );
     } catch (_) {}
+  }
+
+  String _formatSpeed(double bps) {
+    final mbs = bps / (1024 * 1024);
+    if (mbs >= 1.0) {
+      return '${mbs.toStringAsFixed(1)} MB/s';
+    }
+    final kbs = bps / 1024;
+    return '${kbs.toStringAsFixed(0)} KB/s';
   }
 
   String _formatBytes(int bytes) {
@@ -291,41 +289,28 @@ class BackgroundService {
     if (!Platform.isAndroid) return;
     try {
       await FlutterForegroundTask.stopService();
-      
-      final queue = appProviderContainer.read(transferQueueProvider);
-      final completed = queue.where((i) => i.status == TransferItemStatus.completed).toList();
+
+      final queue = ServiceRegistry.read(transferQueueProvider);
       final total = queue.length;
-      
       final isReceiving = queue.any((i) => i.direction == TransferDirection.receiving);
       final actionStr = isReceiving ? 'received' : 'sent';
-      
-      final title = '✅ All $total files $actionStr';
+
+      const title = 'FastShare • Complete';
       final summary = customMessage ?? '$total files $actionStr successfully';
-      
-      final fileList = completed.take(8).map((i) => '✓ ${i.fileName}').join('\n');
-      String expandedBody = fileList;
-      if (completed.length > 8) expandedBody += '\n...and ${completed.length - 8} more';
 
       await _notificationsPlugin.show(
         id: transferNotifId,
         title: title,
         body: summary,
-        notificationDetails: NotificationDetails(
+        notificationDetails: const NotificationDetails(
           android: AndroidNotificationDetails(
             'fastshare_transfer_channel',
             'File Transfers',
-            importance: Importance.high,
-            priority: Priority.high,
+            channelDescription: 'Maintains background file transfers',
+            importance: Importance.defaultImportance,
+            priority: Priority.defaultPriority,
             ongoing: false,
-            showProgress: true,
-            maxProgress: 100,
-            progress: 100,
-            indeterminate: false,
-            styleInformation: BigTextStyleInformation(
-              expandedBody,
-              contentTitle: title,
-              summaryText: summary,
-            ),
+            autoCancel: true,
           ),
         ),
       );
@@ -336,12 +321,11 @@ class BackgroundService {
     if (!Platform.isAndroid) return;
     try {
       await _notificationsPlugin.cancel(id: connectionNotifId);
-      await _notificationsPlugin.cancel(id: transferNotifId);
       await FlutterForegroundTask.stopService();
 
       await _notificationsPlugin.show(
         id: 999,
-        title: '❌ Disconnected',
+        title: 'FastShare • Disconnected',
         body: 'Connection with $deviceName was lost.',
         notificationDetails: const NotificationDetails(
           android: AndroidNotificationDetails(
@@ -363,6 +347,7 @@ class _TransferProgressBatch {
   final int maxProgress;
   final int fileIndex;
   final int totalFiles;
+  final double speedBps;
   final DateTime timestamp;
 
   _TransferProgressBatch({
@@ -371,6 +356,7 @@ class _TransferProgressBatch {
     required this.maxProgress,
     required this.fileIndex,
     required this.totalFiles,
+    required this.speedBps,
     required this.timestamp,
   });
 }

@@ -1,8 +1,6 @@
-import 'dart:convert';
-import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:fastshare/core/repositories/transfer_history_repository.dart';
 
 /// A single completed transfer record
 class TransferRecord {
@@ -64,9 +62,10 @@ class TransferRecord {
   }
 }
 
-
-/// Persistent transfer history — saved to JSON file
+/// Persistent transfer history — saved via ITransferHistoryRepository
 class TransferHistoryNotifier extends Notifier<List<TransferRecord>> {
+  ITransferHistoryRepository get _repo => ref.read(transferHistoryRepositoryProvider);
+
   @override
   List<TransferRecord> build() {
     return [];
@@ -82,23 +81,8 @@ class TransferHistoryNotifier extends Notifier<List<TransferRecord>> {
   Future<void> load() async {
     if (_loaded) return;
     try {
-      final file = await _getHistoryFile();
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        final list = jsonDecode(content) as List;
-        final List<TransferRecord> loaded = [];
-        for (final e in list) {
-          if (e is Map<String, dynamic>) {
-            try {
-              loaded.add(TransferRecord.fromJson(e));
-            } catch (err) {
-              debugPrint('[HISTORY] Skip invalid record: $err');
-            }
-          }
-        }
-        loaded.sort((a, b) => b.timestamp.compareTo(a.timestamp));
-        state = loaded;
-      }
+      final loaded = await _repo.loadHistory();
+      state = loaded;
       _loaded = true;
       debugPrint('[HISTORY] Loaded ${state.length} records');
     } catch (e) {
@@ -108,56 +92,28 @@ class TransferHistoryNotifier extends Notifier<List<TransferRecord>> {
   }
 
   Future<void> addRecord(TransferRecord record) async {
-    await load(); // Ensure we have the existing records before adding/saving
+    await load();
     final newState = [record, ...state];
     debugPrint('[HISTORY] Added: ${record.direction} ${record.fileName}');
     state = newState;
-    await _save();
+    await _repo.saveHistory(state);
   }
 
-  // 👇 NEW DELETE METHOD 👇
   Future<void> deleteRecord(TransferRecord recordToRemove) async {
     await load();
-
     final newState = state.where(
       (r) =>
           !(r.fileName == recordToRemove.fileName &&
             r.timestamp == recordToRemove.timestamp),
     ).toList();
-
     debugPrint('[HISTORY] Deleted: ${recordToRemove.fileName}');
     state = newState;
-    await _save();
+    await _repo.saveHistory(state);
   }
 
   Future<void> clear() async {
     await load();
     state = [];
-    await _save();
-  }
-
-  Future<void> _save() async {
-    try {
-      final file = await _getHistoryFile();
-      final jsonStr = jsonEncode(state.map((r) => r.toJson()).toList());
-      await file.writeAsString(jsonStr);
-    } catch (e) {
-      debugPrint('[HISTORY] Save error: $e');
-    }
-  }
-
-  Future<File> _getHistoryFile() async {
-    String basePath;
-    if (Platform.isWindows) {
-      final userDir =
-          Platform.environment['USERPROFILE'] ?? 'C:\\Users\\Public';
-      basePath = '$userDir\\.fastshare';
-    } else {
-      final dir = await getApplicationDocumentsDirectory();
-      basePath = '${dir.path}/.fastshare';
-    }
-    final directory = Directory(basePath);
-    if (!await directory.exists()) await directory.create(recursive: true);
-    return File('$basePath${Platform.pathSeparator}transfer_history.json');
+    await _repo.clearHistory();
   }
 }

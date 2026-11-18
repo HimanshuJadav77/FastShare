@@ -1,95 +1,158 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:wifi_ftp/core/providers.dart';
-import 'package:wifi_ftp/ui/theme/app_theme.dart';
-import 'package:wifi_ftp/ui/theme/app_animations.dart';
-import 'package:wifi_ftp/ui/widgets/fs_app_bar.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:fastshare/core/providers.dart';
+import 'package:fastshare/ui/theme/app_theme.dart';
+import 'package:fastshare/ui/theme/app_animations.dart';
+import 'package:fastshare/ui/widgets/fs_app_bar.dart';
 
-class HistoryScreen extends ConsumerWidget {
+class HistoryScreen extends ConsumerStatefulWidget {
   const HistoryScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<HistoryScreen> createState() => _HistoryScreenState();
+}
+
+class _HistoryScreenState extends ConsumerState<HistoryScreen>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
     final history = ref.watch(transferHistoryProvider);
     final ext = context.appColors;
-    final topOffset = FsAppBar.bodyTopPadding(context);
 
     return Scaffold(
-      extendBodyBehindAppBar: true,
+      backgroundColor: Colors.black,
       body: Stack(
         children: [
-          Positioned.fill(
-            child: history.isEmpty
-                ? _buildEmptyState(context, ext)
-                : ListView.separated(
-                    padding: EdgeInsets.fromLTRB(20, topOffset, 20, 40),
-                    itemCount: history.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 12),
-                    itemBuilder: (context, index) =>
-                        _buildHistoryCard(context, ref, history[index], ext, index),
-                  ),
+          SafeArea(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 880),
+                child: history.isEmpty
+                    ? _buildEmptyState(context, ext)
+                    : ListView.separated(
+                        physics: const BouncingScrollPhysics(
+                          parent: AlwaysScrollableScrollPhysics(),
+                        ),
+                        padding: const EdgeInsets.fromLTRB(20, 76, 20, 40),
+                        itemCount: history.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                        itemBuilder: (context, index) => _buildHistoryCard(
+                          context,
+                          ref,
+                          history[index],
+                          ext,
+                        ),
+                      ),
+              ),
+            ),
           ),
           FsAppBar(
             title: 'History',
-            onBack: () => Navigator.pop(context),
-            trailing: Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: AppAnimations.scaleOnTap(
-                onTap: () => _confirmClear(context, ref),
-                child: Text('Clear', style: TextStyle(color: ext.danger, fontWeight: FontWeight.bold, fontSize: 13)),
-              ),
-            ),
+            titleFontSize: 20,
+            trailing: history.isNotEmpty
+                ? TextButton(
+                    onPressed: () => _confirmClear(context, ref, ext),
+                    child: Text(
+                      'Clear',
+                      style: TextStyle(
+                        color: ext.danger,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  )
+                : null,
           ),
         ],
       ),
     );
   }
 
-  Widget _buildHistoryCard(BuildContext context, WidgetRef ref, dynamic record, AppThemeExtension ext, int index) {
+  Widget _buildHistoryCard(
+    BuildContext context,
+    WidgetRef ref,
+    TransferRecord record,
+    AppThemeExtension ext,
+  ) {
     final isSending = record.direction == 'sent';
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0.0, end: 1.0),
-      duration: Duration(milliseconds: 300 + (index * 50)),
-      builder: (context, value, child) => Transform.translate(offset: Offset(0, 10 * (1 - value)), child: Opacity(opacity: value, child: child)),
+    final hasFile =
+        record.filePath != null && File(record.filePath!).existsSync();
+
+    return AppAnimations.scaleOnTap(
+      onTap: () async {
+        if (hasFile) {
+          await OpenFilex.open(record.filePath!);
+        } else {
+          context.showAppSnackBar('File Not Found', isError: true);
+        }
+      },
       child: Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(color: Theme.of(context).cardColor, borderRadius: BorderRadius.circular(20), boxShadow: ext.antiGravityShadow),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: ext.cardBackground,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: ext.surfaceBorder, width: 0.8),
+        ),
         child: Row(
           children: [
             Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(color: (isSending ? Theme.of(context).primaryColor : ext.success).withValues(alpha: 0.1), shape: BoxShape.circle),
-              child: Icon(isSending ? Icons.arrow_upward_rounded : Icons.arrow_downward_rounded, color: isSending ? Theme.of(context).primaryColor : ext.success, size: 18),
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: (isSending ? ext.primaryOrange : ext.success).withValues(
+                  alpha: 0.12,
+                ),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(
+                isSending ? Icons.upload_rounded : Icons.download_rounded,
+                color: isSending ? ext.primaryOrange : ext.success,
+                size: 20,
+              ),
             ),
-            const SizedBox(width: 16),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(record.fileName, style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Theme.of(context).colorScheme.onSurface)),
+                  Text(
+                    record.fileName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 14,
+                      color: Colors.white,
+                    ),
+                  ),
                   const SizedBox(height: 2),
-                  Text(record.deviceName, style: TextStyle(color: ext.textMuted, fontSize: 12, fontWeight: FontWeight.w500)),
+                  Text(
+                    '${record.deviceName} • ${record.fileSizeFormatted}',
+                    style: TextStyle(
+                      color: ext.textMuted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
                 ],
               ),
             ),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(record.fileSizeFormatted, style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Theme.of(context).colorScheme.onSurface)),
-                Text(_formatDate(record.timestamp), style: TextStyle(color: ext.textMuted, fontSize: 10, fontWeight: FontWeight.bold)),
-              ],
-            ),
-            const SizedBox(width: 8),
-            AppAnimations.scaleOnTap(
-              onTap: () => ref.read(transferHistoryProvider.notifier).deleteRecord(record),
-              child: Container(
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: ext.danger.withValues(alpha: 0.1),
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(Icons.delete_outline_rounded, color: ext.danger, size: 16),
+            IconButton(
+              icon: Icon(
+                Icons.delete_outline_rounded,
+                color: ext.textMuted,
+                size: 18,
               ),
+              tooltip: 'Delete Record',
+              onPressed: () => ref
+                  .read(deleteHistoryRecordUseCaseProvider)
+                  .call(record),
             ),
           ],
         ),
@@ -97,35 +160,67 @@ class HistoryScreen extends ConsumerWidget {
     );
   }
 
-  String _formatDate(DateTime dt) => '${dt.day}/${dt.month} ${dt.hour}:${dt.minute.toString().padLeft(2, '0')}';
-
   Widget _buildEmptyState(BuildContext context, AppThemeExtension ext) {
-    return Center(child: Column(mainAxisSize: MainAxisSize.min, children: [Icon(Icons.history_toggle_off_rounded, size: 80, color: Theme.of(context).primaryColor.withValues(alpha: 0.1)), const SizedBox(height: 24), Text('No History Yet', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Theme.of(context).colorScheme.onSurface)), const SizedBox(height: 8), Text('Your transfers will appear here', style: TextStyle(color: ext.textMuted))]));
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.history_toggle_off_rounded,
+            size: 54,
+            color: ext.textMuted.withValues(alpha: 0.4),
+          ),
+          const SizedBox(height: 16),
+          const Text(
+            'No History',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: Colors.white,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'No Transferred Files',
+            style: TextStyle(fontSize: 12, color: ext.textMuted),
+          ),
+        ],
+      ),
+    );
   }
 
-  void _confirmClear(BuildContext context, WidgetRef ref) {
+  void _confirmClear(
+    BuildContext context,
+    WidgetRef ref,
+    AppThemeExtension ext,
+  ) {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: Theme.of(context).colorScheme.surface,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        title: Text(
+        backgroundColor: const Color(0xFF16161A),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text(
           'Clear History?',
-          style: TextStyle(
-            fontWeight: FontWeight.w900,
-            color: Theme.of(context).brightness == Brightness.dark ? Colors.white : Colors.black,
-            letterSpacing: -0.5,
-          ),
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
         ),
-        content: const Text('This will remove all transfer records permanently.'),
+        content: Text(
+          'Clear Transfer Records? Saved Files Remain.',
+          style: TextStyle(color: ext.textMuted, fontSize: 13),
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel', style: TextStyle(fontWeight: FontWeight.w600))),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('Cancel', style: TextStyle(color: ext.textMuted)),
+          ),
           TextButton(
             onPressed: () {
-              ref.read(transferHistoryProvider.notifier).clear();
+              ref.read(clearHistoryUseCaseProvider).call();
               Navigator.pop(ctx);
             },
-            child: Text('Clear All', style: TextStyle(color: context.appColors.danger, fontWeight: FontWeight.bold)),
+            child: Text(
+              'Clear All',
+              style: TextStyle(color: ext.danger, fontWeight: FontWeight.bold),
+            ),
           ),
         ],
       ),

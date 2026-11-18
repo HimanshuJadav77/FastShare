@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:wifi_ftp/core/transfer/protocol_constants.dart';
+import 'package:fastshare/core/transfer/protocol_constants.dart';
 
 class AdaptiveTransferConfig {
   final int chunkSize;
@@ -17,7 +17,10 @@ class AdaptiveTransferConfig {
   });
 
   /// Determine optimal config based on WiFi link speed
-  static AdaptiveTransferConfig forLinkSpeed(int linkSpeedMbps, {bool isAndroid = false}) {
+  static AdaptiveTransferConfig forLinkSpeed(
+    int linkSpeedMbps, {
+    bool isAndroid = false,
+  }) {
     if (linkSpeedMbps < 50) {
       // Weak 2.4GHz or poor signal
       return const AdaptiveTransferConfig(
@@ -32,35 +35,35 @@ class AdaptiveTransferConfig {
       return AdaptiveTransferConfig(
         chunkSize: 2 * 1024 * 1024, // 2MB
         parallelStreams: isAndroid ? 2 : 3,
-        flushInterval: 1 * 1024 * 1024, // 1MB
-        receiverHighWaterMark: 8 * 1024 * 1024,
-        receiverLowWaterMark: 2 * 1024 * 1024,
-      );
-    } else if (linkSpeedMbps < 600) {
-      // Good 5GHz — target ~25 MB/s
-      return AdaptiveTransferConfig(
-        chunkSize: 4 * 1024 * 1024, // 4MB
-        parallelStreams: isAndroid ? 2 : 4, // >1 is now SAFE (writes are serialized)
-        flushInterval: 8 * 1024 * 1024, // 8MB — amortize flush() cost
-        receiverHighWaterMark: 48 * 1024 * 1024, // must exceed 2x max chunk
+        flushInterval: 8 * 1024 * 1024, // 8MB
+        receiverHighWaterMark: 32 * 1024 * 1024,
         receiverLowWaterMark: 8 * 1024 * 1024,
       );
-    } else if (linkSpeedMbps < 1200) {
-      // Strong 5GHz / WiFi 6 — target 25-30 MB/s
+    } else if (linkSpeedMbps < 600) {
+      // Good 5GHz — target 30-40 MB/s
       return AdaptiveTransferConfig(
-        chunkSize: 8 * 1024 * 1024, // 8MB
-        parallelStreams: isAndroid ? 2 : 6,
+        chunkSize: 4 * 1024 * 1024, // 4MB
+        parallelStreams: isAndroid ? 2 : 4,
         flushInterval: 16 * 1024 * 1024, // 16MB
         receiverHighWaterMark: 48 * 1024 * 1024,
         receiverLowWaterMark: 8 * 1024 * 1024,
+      );
+    } else if (linkSpeedMbps < 1200) {
+      // Strong 5GHz / WiFi 6 — target 35-45 MB/s
+      return AdaptiveTransferConfig(
+        chunkSize: 8 * 1024 * 1024, // 8MB
+        parallelStreams: isAndroid ? 3 : 6,
+        flushInterval: 24 * 1024 * 1024, // 24MB
+        receiverHighWaterMark: 64 * 1024 * 1024,
+        receiverLowWaterMark: 16 * 1024 * 1024,
       );
     } else {
       // WiFi 6E/7 / 6GHz
       return AdaptiveTransferConfig(
         chunkSize: 16 * 1024 * 1024, // 16MB
-        parallelStreams: isAndroid ? 3 : 8,
+        parallelStreams: isAndroid ? 4 : 8,
         flushInterval: 32 * 1024 * 1024, // 32MB
-        receiverHighWaterMark: 64 * 1024 * 1024, // > 2x 16MB chunk + slack
+        receiverHighWaterMark: 64 * 1024 * 1024,
         receiverLowWaterMark: 16 * 1024 * 1024,
       );
     }
@@ -70,13 +73,135 @@ class AdaptiveTransferConfig {
   static AdaptiveTransferConfig defaults({bool isAndroid = false}) {
     return AdaptiveTransferConfig(
       chunkSize: ProtocolConstants.chunkSize,
-      parallelStreams: isAndroid 
-          ? ProtocolConstants.parallelStreamsAndroid 
+      parallelStreams: isAndroid
+          ? ProtocolConstants.parallelStreamsAndroid
           : ProtocolConstants.parallelStreamsDesktop,
       flushInterval: ProtocolConstants.flushEveryBytes,
-      receiverHighWaterMark: 8 * 1024 * 1024,
-      receiverLowWaterMark: 2 * 1024 * 1024,
+      receiverHighWaterMark: 48 * 1024 * 1024,
+      receiverLowWaterMark: 8 * 1024 * 1024,
     );
+  }
+
+  /// Create synchronized configuration from a negotiated global chunk size
+  static AdaptiveTransferConfig forNegotiatedChunk(
+    int negotiatedChunk, {
+    bool isAndroid = false,
+    String speedMode = 'high',
+  }) {
+    final int parallel;
+    if (speedMode == 'low') {
+      parallel = 1;
+    } else {
+      parallel = isAndroid ? 2 : (negotiatedChunk >= 8 * 1024 * 1024 ? 4 : 3);
+    }
+    final highWater = (negotiatedChunk * 8).clamp(32 * 1024 * 1024, 64 * 1024 * 1024);
+    final lowWater = (negotiatedChunk * 2).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
+    final flush = (negotiatedChunk * 4).clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
+
+    return AdaptiveTransferConfig(
+      chunkSize: negotiatedChunk,
+      parallelStreams: parallel,
+      flushInterval: flush,
+      receiverHighWaterMark: highWater,
+      receiverLowWaterMark: lowWater,
+    );
+  }
+}
+
+/// Device chunk size capabilities
+class ChunkCapability {
+  final int minChunk;
+  final int maxChunk;
+  final int preferredChunk;
+
+  const ChunkCapability({
+    required this.minChunk,
+    required this.maxChunk,
+    required this.preferredChunk,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'min_chunk_size': minChunk,
+    'max_chunk_size': maxChunk,
+    'preferred_chunk_size': preferredChunk,
+  };
+
+  factory ChunkCapability.fromJson(Map<String, dynamic> json) {
+    return ChunkCapability(
+      minChunk: (json['min_chunk_size'] as num?)?.toInt() ?? (1 * 1024 * 1024),
+      maxChunk: (json['max_chunk_size'] as num?)?.toInt() ?? (4 * 1024 * 1024),
+      preferredChunk: (json['preferred_chunk_size'] as num?)?.toInt() ??
+          (json['chunk_size'] as num?)?.toInt() ??
+          (4 * 1024 * 1024),
+    );
+  }
+}
+
+/// Smart Global Chunk Negotiator for cross-device compatibility
+class ChunkNegotiator {
+  static const int minChunkSize = 1 * 1024 * 1024; // 1 MB
+  static const int defaultChunkSize = 4 * 1024 * 1024; // 4 MB
+  static const int maxChunkSizeMobile = 4 * 1024 * 1024; // 4 MB (safe for mobile memory)
+  static const int maxChunkSizeDesktop = 8 * 1024 * 1024; // 8 MB
+
+  /// Determine local device chunk capabilities based on platform and speed mode
+  static ChunkCapability getLocalCapability({int? linkSpeedMbps, String speedMode = 'high'}) {
+    final isMobile = Platform.isAndroid || Platform.isIOS;
+    if (speedMode == 'low') {
+      return const ChunkCapability(
+        minChunk: minChunkSize,
+        maxChunk: 2 * 1024 * 1024,
+        preferredChunk: 1 * 1024 * 1024,
+      );
+    } else if (speedMode == 'standard') {
+      return ChunkCapability(
+        minChunk: minChunkSize,
+        maxChunk: 4 * 1024 * 1024,
+        preferredChunk: isMobile ? 2 * 1024 * 1024 : 4 * 1024 * 1024,
+      );
+    }
+
+    final maxChunk = isMobile ? maxChunkSizeMobile : maxChunkSizeDesktop;
+    int preferred = isMobile ? 4 * 1024 * 1024 : 8 * 1024 * 1024;
+
+    if (linkSpeedMbps != null && linkSpeedMbps > 0) {
+      if (linkSpeedMbps < 50) {
+        preferred = 1 * 1024 * 1024;
+      } else if (linkSpeedMbps < 150) {
+        preferred = 2 * 1024 * 1024;
+      }
+    }
+
+    return ChunkCapability(
+      minChunk: minChunkSize,
+      maxChunk: maxChunk,
+      preferredChunk: preferred.clamp(minChunkSize, maxChunk),
+    );
+  }
+
+  /// Deterministically negotiate a unified global chunk size supported by BOTH peers
+  static int negotiate({
+    required ChunkCapability local,
+    required int peerMin,
+    required int peerMax,
+    required int peerPreferred,
+  }) {
+    // 1. Mutual maximum ceiling: neither peer can exceed what it can buffer
+    final effectiveMax = local.maxChunk < peerMax ? local.maxChunk : peerMax;
+    final effectiveMin = local.minChunk > peerMin ? local.minChunk : peerMin;
+
+    // 2. Select the optimal match between preferred sizes
+    int candidate = local.preferredChunk < peerPreferred ? local.preferredChunk : peerPreferred;
+
+    // 3. Clamp candidate to the mutually supported window
+    if (candidate > effectiveMax) candidate = effectiveMax;
+    if (candidate < effectiveMin) candidate = effectiveMin;
+
+    // 4. Quantize to clean power-of-2 standard chunk sizes (1MB, 2MB, 4MB, 8MB)
+    if (candidate >= 8 * 1024 * 1024) return 8 * 1024 * 1024;
+    if (candidate >= 4 * 1024 * 1024) return 4 * 1024 * 1024;
+    if (candidate >= 2 * 1024 * 1024) return 2 * 1024 * 1024;
+    return 1 * 1024 * 1024;
   }
 }
 
@@ -99,7 +224,6 @@ class WifiLinkSpeed {
     try {
       // Use network_info_plus or platform channel to get link speed
       // For now, return null to use defaults
-      // TODO: Implement via platform channel to WifiManager.getConnectionInfo().linkSpeed
       return null;
     } catch (_) {
       return null;
@@ -112,8 +236,10 @@ class WifiLinkSpeed {
       final result = await Process.run('netsh', ['wlan', 'show', 'interfaces']);
       if (result.exitCode == 0) {
         final output = result.stdout as String;
-        // Parse "Receive rate" or "Transmit rate" 
-        final rxMatch = RegExp(r'(?:Receive|Transmit)\s+rate\s*:\s*(\d+)\s*Mbps').firstMatch(output);
+        // Parse "Receive rate" or "Transmit rate"
+        final rxMatch = RegExp(
+          r'(?:Receive|Transmit)\s+rate\s*:\s*(\d+)\s*Mbps',
+        ).firstMatch(output);
         if (rxMatch != null) {
           return int.tryParse(rxMatch.group(1)!);
         }
@@ -125,7 +251,10 @@ class WifiLinkSpeed {
   static Future<int?> _getMacOSLinkSpeed() async {
     try {
       // Use airport -I or networksetup
-      final result = await Process.run('/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport', ['-I']);
+      final result = await Process.run(
+        '/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport',
+        ['-I'],
+      );
       if (result.exitCode == 0) {
         final output = result.stdout as String;
         final match = RegExp(r'lastTxRate:\s*(\d+)').firstMatch(output);
@@ -143,7 +272,9 @@ class WifiLinkSpeed {
       final result = await Process.run('iwconfig', []);
       if (result.exitCode == 0) {
         final output = result.stdout as String;
-        final match = RegExp(r'Bit Rate[=:]\s*(\d+(?:\.\d+)?)\s*Mb/s').firstMatch(output);
+        final match = RegExp(
+          r'Bit Rate[=:]\s*(\d+(?:\.\d+)?)\s*Mb/s',
+        ).firstMatch(output);
         if (match != null) {
           return double.tryParse(match.group(1)!)?.round();
         }

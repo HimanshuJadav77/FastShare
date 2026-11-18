@@ -12,13 +12,21 @@ abstract class AdaptiveFilePicker {
   }
 
   static Future<List<String>?> _pickFilesAndroid(BuildContext context) async {
-    final result = await showModalBottomSheet<List<String>>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => const _StorageBrowserSheet(),
-    );
-    return result;
+    try {
+      final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+      if (result != null && result.paths.whereType<String>().isNotEmpty) {
+        return result.paths.whereType<String>().toList();
+      }
+      return null;
+    } catch (_) {
+      if (!context.mounted) return null;
+      return showModalBottomSheet<List<String>>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => const _StorageBrowserSheet(),
+      );
+    }
   }
 
   static Future<List<String>?> _pickFilesDesktop() async {
@@ -162,7 +170,9 @@ class _StorageBrowserSheetState extends State<_StorageBrowserSheet> {
                         final selected = _selectedPaths.contains(item.path);
                         return ListTile(
                           leading: Icon(
-                            item.isDirectory ? Icons.folder_rounded : Icons.insert_drive_file_rounded,
+                            item.isDirectory
+                                ? (selected ? Icons.folder_rounded : Icons.folder_outlined)
+                                : (selected ? Icons.insert_drive_file_rounded : Icons.insert_drive_file_outlined),
                             color: selected ? theme.primaryColor : theme.iconTheme.color,
                           ),
                           title: Text(item.name, style: TextStyle(fontWeight: selected ? FontWeight.bold : FontWeight.normal)),
@@ -170,10 +180,10 @@ class _StorageBrowserSheetState extends State<_StorageBrowserSheet> {
                               ? Text(_formatBytes(item.size!))
                               : null,
                           trailing: selected
-                              ? Icon(Icons.check_circle, color: theme.primaryColor)
+                              ? Icon(Icons.check_circle_rounded, color: theme.primaryColor)
                               : item.isDirectory
                                   ? Icon(Icons.chevron_right_rounded, color: theme.iconTheme.color)
-                                  : null,
+                                  : Icon(Icons.radio_button_unchecked_rounded, color: theme.iconTheme.color?.withValues(alpha: 0.38), size: 20),
                           onTap: () => _navigateTo(item),
                           selected: selected,
                           selectedTileColor: theme.primaryColor.withValues(alpha: 0.08),

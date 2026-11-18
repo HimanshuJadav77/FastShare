@@ -1,0 +1,134 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fastshare/core/transfer/transfer_queue.dart';
+
+void main() {
+  group('TransferItem Model & Immutability', () {
+    test('computes correct formatted file sizes', () {
+      const itemBytes = TransferItem(
+        id: '1',
+        fileName: 'small.txt',
+        fileSize: 500,
+        direction: TransferDirection.sending,
+      );
+      expect(itemBytes.fileSizeFormatted, equals('500 B'));
+
+      const itemKb = TransferItem(
+        id: '2',
+        fileName: 'medium.jpg',
+        fileSize: 1500 * 1024,
+        direction: TransferDirection.sending,
+      );
+      expect(itemKb.fileSizeFormatted, equals('1.5 MB'));
+
+      const itemGb = TransferItem(
+        id: '3',
+        fileName: 'movie.mkv',
+        fileSize: 2 * 1024 * 1024 * 1024,
+        direction: TransferDirection.receiving,
+      );
+      expect(itemGb.fileSizeFormatted, equals('2.0 GB'));
+    });
+
+    test('canResume returns true only when bytesTransferred is strictly positive and less than total', () {
+      const itemUnstarted = TransferItem(
+        id: '1',
+        fileName: 'f.zip',
+        fileSize: 1000,
+        direction: TransferDirection.sending,
+        bytesTransferred: 0,
+      );
+      expect(itemUnstarted.canResume, isFalse);
+
+      const itemPartial = TransferItem(
+        id: '2',
+        fileName: 'f.zip',
+        fileSize: 1000,
+        direction: TransferDirection.sending,
+        bytesTransferred: 400,
+        status: TransferItemStatus.paused,
+      );
+      expect(itemPartial.canResume, isTrue);
+
+      const itemDone = TransferItem(
+        id: '3',
+        fileName: 'f.zip',
+        fileSize: 1000,
+        direction: TransferDirection.sending,
+        bytesTransferred: 1000,
+        status: TransferItemStatus.completed,
+      );
+      expect(itemDone.canResume, isFalse);
+    });
+
+    test('serializes and deserializes cleanly to/from JSON map', () {
+      const original = TransferItem(
+        id: 'item-101',
+        fileName: 'archive.tar.gz',
+        fileSize: 52428800,
+        direction: TransferDirection.sending,
+        progress: 0.5,
+        bytesTransferred: 26214400,
+        status: TransferItemStatus.transferring,
+        batchIndex: 2,
+        batchTotal: 5,
+      );
+
+      final json = original.toJson();
+      final restored = TransferItem.fromJson(json);
+
+      expect(restored.id, equals(original.id));
+      expect(restored.fileName, equals(original.fileName));
+      expect(restored.fileSize, equals(original.fileSize));
+      expect(restored.direction, equals(original.direction));
+      expect(restored.bytesTransferred, equals(original.bytesTransferred));
+      expect(restored.batchIndex, equals(2));
+      expect(restored.batchTotal, equals(5));
+    });
+
+    test('copyWith produces modified copy without mutating original', () {
+      const original = TransferItem(
+        id: '1',
+        fileName: 'test.mp4',
+        fileSize: 1000,
+        direction: TransferDirection.sending,
+        status: TransferItemStatus.waiting,
+      );
+
+      final active = original.copyWith(
+        status: TransferItemStatus.transferring,
+        progress: 0.25,
+      );
+
+      expect(original.status, equals(TransferItemStatus.waiting));
+      expect(original.progress, equals(0.0));
+
+      expect(active.status, equals(TransferItemStatus.transferring));
+      expect(active.progress, equals(0.25));
+    });
+
+    test('serializes and deserializes stalled and recovering statuses', () {
+      const stalledItem = TransferItem(
+        id: 'stalled-1',
+        fileName: 'movie.mkv',
+        fileSize: 2000000000,
+        direction: TransferDirection.sending,
+        status: TransferItemStatus.stalled,
+      );
+      final jsonStalled = stalledItem.toJson();
+      final restoredStalled = TransferItem.fromJson(jsonStalled);
+      expect(restoredStalled.status, equals(TransferItemStatus.stalled));
+
+      const recoveringItem = TransferItem(
+        id: 'recovering-1',
+        fileName: 'movie.mkv',
+        fileSize: 2000000000,
+        direction: TransferDirection.sending,
+        status: TransferItemStatus.recovering,
+      );
+      final jsonRecovering = recoveringItem.toJson();
+      final restoredRecovering = TransferItem.fromJson(jsonRecovering);
+      expect(restoredRecovering.status, equals(TransferItemStatus.recovering));
+    });
+  });
+}
+

@@ -2,9 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:wifi_ftp/core/data/models/device_model.dart';
-import 'package:network_info_plus/network_info_plus.dart';
-import 'package:wifi_ftp/core/transfer/protocol_constants.dart';
+import 'package:fastshare/core/data/models/device_model.dart';
+import 'package:fastshare/core/transfer/protocol_constants.dart';
 
 class WifiService {
   int discoveryPort = ProtocolConstants.discoveryPort;
@@ -22,61 +21,95 @@ class WifiService {
 
   Stream<List<DeviceModel>> get discoveredDevices => _deviceController.stream;
   List<DeviceModel> get currentDevices => List.unmodifiable(_discoveredDevices);
+  bool get isDiscovering => _socket != null || _broadcastTimer != null;
 
-  Future<String?> getLocalIp() async {
-    // Method 1: network_info_plus (works when connected TO a WiFi network)
-    try {
-      String? ip = await NetworkInfo().getWifiIP();
-      debugPrint('[DISCOVERY] network_info_plus IP: $ip');
-      if (ip != null && ip != '0.0.0.0' && !ip.startsWith('127.')) return ip;
-    } catch (e) {
-      debugPrint('[DISCOVERY] network_info_plus failed: $e');
-    }
-
-    // Method 2: Scan all network interfaces
-    // When the phone IS the hotspot, network_info_plus returns null.
-    // We must find the hotspot gateway interface (usually wlan/ap/swlan on 192.168.43.1)
+  Future<List<String>> getAllLocalIps() async {
+    final ips = <String>[];
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLinkLocal: false,
       );
 
-      // Cellular interface names to SKIP (these are mobile data, not local network)
+      // Cellular interface names to skip
       const cellularPrefixes = ['ccmni', 'rmnet', 'pdp', 'ppp', 'cdma'];
+      const virtualKeywords = [
+        'virtualbox',
+        'vmware',
+        'vethernet',
+        'vbox',
+        'loopback',
+        'bluetooth',
+        'tap',
+        'tun',
+        'dummy',
+      ];
+      const wifiKeywords = [
+        'wi-fi',
+        'wifi',
+        'wlan',
+        'en0',
+        'wl',
+        'ap0',
+        'swlan',
+        'wireless',
+      ];
 
-      String? bestIp;
+      final wifiIps = <String>[];
+      final otherLanIps = <String>[];
+      final fallbackIps = <String>[];
+
       for (var iface in interfaces) {
         final nameLower = iface.name.toLowerCase();
         final isCellular = cellularPrefixes.any(
           (prefix) => nameLower.startsWith(prefix),
         );
+        if (isCellular) continue;
 
-        debugPrint(
-          '[DISCOVERY] Interface: ${iface.name} (cellular: $isCellular)',
+        final isVirtual = virtualKeywords.any(
+          (kw) => nameLower.contains(kw),
         );
-        for (var addr in iface.addresses) {
-          debugPrint(
-            '[DISCOVERY]   Address: ${addr.address} (loopback: ${addr.isLoopback})',
-          );
-          if (addr.isLoopback || isCellular) continue;
+        final isWifi = wifiKeywords.any(
+          (kw) => nameLower.contains(kw),
+        );
 
-          // Prefer 192.168.x.x (hotspot/LAN range)
-          if (addr.address.startsWith('192.168.')) return addr.address;
-          // Fallback to any other private IP
-          bestIp ??= addr.address;
+        for (var addr in iface.addresses) {
+          if (addr.isLoopback) continue;
+          final ip = addr.address;
+          if (ip.startsWith('169.254.')) continue;
+
+          if (isWifi) {
+            wifiIps.add(ip);
+          } else if (!isVirtual) {
+            otherLanIps.add(ip);
+          } else {
+            fallbackIps.add(ip);
+          }
         }
       }
-      if (bestIp != null) return bestIp;
+
+      ips.addAll(wifiIps);
+      ips.addAll(otherLanIps);
+      ips.addAll(fallbackIps);
     } catch (e) {
       debugPrint('[DISCOVERY] NetworkInterface.list failed: $e');
     }
+    return ips;
+  }
+
+  Future<String?> getLocalIp() async {
+    final all = await getAllLocalIps();
+    if (all.isNotEmpty) return all.first;
 
     debugPrint('[DISCOVERY] WARNING: No usable IP address found!');
     return null;
   }
 
   Future<void> startDiscovery(DeviceModel localDevice) async {
+    if (isDiscovering) {
+      debugPrint('[DISCOVERY] Discovery already active, skipping re-bind.');
+      return;
+    }
     final ip = await getLocalIp();
     if (ip == null) {
       debugPrint(
@@ -101,52 +134,53 @@ class WifiService {
     }
 
     // Listen for incoming broadcasts
-    _socket!.listen((RawSocketEvent event) {
-      if (event == RawSocketEvent.read) {
-        final datagram = _socket?.receive();
-        if (datagram != null) {
-          try {
-            final jsonStr = utf8.decode(datagram.data);
-            final json = jsonDecode(jsonStr);
-            final device = DeviceModel.fromJson(json);
-            final actualIp = datagram.address.address;
+    _socket!.listen(
+      (RawSocketEvent event) {
+        if (event == RawSocketEvent.read) {
+          final datagram = _socket?.receive();
+          if (datagram != null) {
+            try {
+              final jsonStr = utf8.decode(datagram.data);
+              final json = jsonDecode(jsonStr);
+              final device = DeviceModel.fromJson(json);
+              final actualIp = datagram.address.address;
 
-            debugPrint(
-              '[DISCOVERY] Received broadcast from $actualIp: ${device.deviceName}',
-            );
+              if (device.deviceId != localDevice.deviceId) {
+                _lastSeen[device.deviceId] = DateTime.now();
 
-            if (device.deviceId != localDevice.deviceId) {
-              _lastSeen[device.deviceId] = DateTime.now();
-
-              // Update or add device
-              final existingIndex = _discoveredDevices.indexWhere(
-                (d) => d.deviceId == device.deviceId,
-              );
-              final updatedDevice = DeviceModel(
-                deviceId: device.deviceId,
-                deviceName: device.deviceName,
-                deviceType: device.deviceType,
-                ip: actualIp,
-                port: device.port,
-                capabilities: device.capabilities,
-              );
-
-              if (existingIndex >= 0) {
-                _discoveredDevices[existingIndex] = updatedDevice;
-              } else {
-                _discoveredDevices.add(updatedDevice);
-                debugPrint(
-                  '[DISCOVERY] NEW device added: ${device.deviceName} @ $actualIp',
+                // Update or add device
+                final existingIndex = _discoveredDevices.indexWhere(
+                  (d) => d.deviceId == device.deviceId,
                 );
+                final updatedDevice = DeviceModel(
+                  deviceId: device.deviceId,
+                  deviceName: device.deviceName,
+                  deviceType: device.deviceType,
+                  ip: actualIp,
+                  port: device.port,
+                  capabilities: device.capabilities,
+                );
+
+                if (existingIndex >= 0) {
+                  _discoveredDevices[existingIndex] = updatedDevice;
+                } else {
+                  _discoveredDevices.add(updatedDevice);
+                }
+                if (!_deviceController.isClosed) {
+                  _deviceController.add(List.unmodifiable(_discoveredDevices));
+                }
               }
-              _deviceController.add(List.unmodifiable(_discoveredDevices));
+            } catch (e) {
+              debugPrint('[DISCOVERY] Failed to parse broadcast: $e');
             }
-          } catch (e) {
-            debugPrint('[DISCOVERY] Failed to parse broadcast: $e');
           }
         }
-      }
-    });
+      },
+      onError: (err) {
+        debugPrint('[DISCOVERY] UDP Socket error: $err');
+      },
+      cancelOnError: false,
+    );
 
     // Start mDNS discovery as fallback (works across subnets, VPNs, etc.)
     await _startMdnsDiscovery(localDevice);
@@ -217,14 +251,20 @@ class WifiService {
       debugPrint('[MDNS] mDNS socket bound to 224.0.0.251:5353');
 
       // Listen for mDNS responses
-      _mdnsSubscription = _mdnsSocket!.listen((RawSocketEvent event) {
-        if (event == RawSocketEvent.read) {
-          final datagram = _mdnsSocket?.receive();
-          if (datagram != null) {
-            _handleMdnsResponse(datagram, localDevice);
+      _mdnsSubscription = _mdnsSocket!.listen(
+        (RawSocketEvent event) {
+          if (event == RawSocketEvent.read) {
+            final datagram = _mdnsSocket?.receive();
+            if (datagram != null) {
+              _handleMdnsResponse(datagram, localDevice);
+            }
           }
-        }
-      });
+        },
+        onError: (err) {
+          debugPrint('[MDNS] Socket error: $err');
+        },
+        cancelOnError: false,
+      );
 
       // Send mDNS query for FastShare service
       _sendMdnsQuery(localDevice);
@@ -305,6 +345,9 @@ class WifiService {
     _socket = null;
     _discoveredDevices.clear();
     _lastSeen.clear();
+    if (!_deviceController.isClosed) {
+      _deviceController.add(<DeviceModel>[]);
+    }
     debugPrint('[DISCOVERY] Stopped (UDP + mDNS).');
   }
 }

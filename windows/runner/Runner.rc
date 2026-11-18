@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.example" "\0"
-            VALUE "FileDescription", "wifi_ftp" "\0"
+            VALUE "CompanyName", "FastShare" "\0"
+            VALUE "FileDescription", "FastShare" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "com.sagecoder.fastshare" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.example. All rights reserved." "\0"
-            VALUE "OriginalFilename", "wifi_ftp.exe" "\0"
-            VALUE "ProductName", "wifi_ftp" "\0"
+            VALUE "InternalName", "FastShare" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 FastShare. All rights reserved." "\0"
+            VALUE "OriginalFilename", "FastShare.exe" "\0"
+            VALUE "ProductName", "FastShare" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

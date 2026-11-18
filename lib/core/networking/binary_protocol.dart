@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
-import 'package:wifi_ftp/core/utilities/crc32.dart';
+import 'package:fastshare/core/utilities/crc32.dart';
 
 /// Binary frame protocol for FastShare
 /// Replaces JSON headers with compact binary format for better performance

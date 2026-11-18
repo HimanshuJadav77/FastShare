@@ -4,18 +4,19 @@ import 'dart:isolate';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
-import 'package:wifi_ftp/core/transfer/transfer_queue.dart';
-import 'package:wifi_ftp/core/transfer/transfer_history.dart';
-import 'package:wifi_ftp/core/transfer/transfer_telemetry.dart';
-import 'package:wifi_ftp/core/transfer/isolate_sender.dart';
-import 'package:wifi_ftp/core/transfer/isolate_receiver.dart';
-import 'package:wifi_ftp/core/transfer/background_service.dart';
-import 'package:wifi_ftp/core/transfer/protocol_constants.dart';
-import 'package:wifi_ftp/core/transfer/adaptive_config.dart';
-import 'package:wifi_ftp/core/networking/dialog_manager.dart';
-import 'package:wifi_ftp/core/utilities/fast_logger.dart';
-import 'package:wifi_ftp/core/providers.dart';
-import 'package:wifi_ftp/main.dart';
+import 'package:fastshare/core/networking/app_connection.dart';
+import 'package:fastshare/core/networking/heartbeat_manager.dart';
+import 'package:fastshare/core/transfer/transfer_queue.dart';
+import 'package:fastshare/core/transfer/transfer_telemetry.dart';
+import 'package:fastshare/core/transfer/isolate_sender.dart';
+import 'package:fastshare/core/transfer/isolate_receiver.dart';
+import 'package:fastshare/core/transfer/background_service.dart';
+import 'package:fastshare/core/transfer/protocol_constants.dart';
+import 'package:fastshare/core/transfer/adaptive_config.dart';
+import 'package:fastshare/core/networking/dialog_manager.dart';
+import 'package:fastshare/core/utilities/fast_logger.dart';
+import 'package:fastshare/core/providers.dart';
+import 'package:fastshare/core/services/service_registry.dart';
 import 'package:storage_space/storage_space.dart';
 
 class FileTransferService {
@@ -26,37 +27,59 @@ class FileTransferService {
   String sessionToken = '';
 
   int get dataPort => ProtocolConstants.dataPort;
-  
+
   AdaptiveTransferConfig? _adaptiveConfig;
-  
+  int? _negotiatedChunkSize;
+
   int get parallelStreams {
     final config = _getAdaptiveConfig();
     return config.parallelStreams;
   }
-  
+
   int get chunkSize {
+    if (_negotiatedChunkSize != null) return _negotiatedChunkSize!;
     final config = _getAdaptiveConfig();
     return config.chunkSize;
   }
-  
+
   int get flushInterval {
     final config = _getAdaptiveConfig();
     return config.flushInterval;
   }
-  
+
   int get receiverHighWaterMark {
     final config = _getAdaptiveConfig();
     return config.receiverHighWaterMark;
   }
-  
+
   int get receiverLowWaterMark {
     final config = _getAdaptiveConfig();
     return config.receiverLowWaterMark;
   }
 
+  void setNegotiatedChunkSize(int size) {
+    _negotiatedChunkSize = size;
+    _adaptiveConfig = AdaptiveTransferConfig.forNegotiatedChunk(
+      size,
+      isAndroid: Platform.isAndroid,
+      speedMode: transferSpeedMode,
+    );
+    FastLogger.info(
+      'Locked global session chunk size: ${size ~/ (1024 * 1024)}MB (parallel: ${_adaptiveConfig!.parallelStreams})',
+      category: 'TRANSFER',
+    );
+  }
+
+  void resetNegotiatedChunkSize() {
+    _negotiatedChunkSize = null;
+    _adaptiveConfig = null;
+  }
+
   AdaptiveTransferConfig _getAdaptiveConfig() {
     if (_adaptiveConfig != null) return _adaptiveConfig!;
-    _adaptiveConfig = AdaptiveTransferConfig.defaults(isAndroid: Platform.isAndroid);
+    _adaptiveConfig = AdaptiveTransferConfig.defaults(
+      isAndroid: Platform.isAndroid,
+    );
     return _adaptiveConfig!;
   }
 
@@ -64,26 +87,43 @@ class FileTransferService {
     final linkSpeed = await WifiLinkSpeed.getLinkSpeedMbps();
     if (linkSpeed != null && linkSpeed > 0) {
       _adaptiveConfig = AdaptiveTransferConfig.forLinkSpeed(
-        linkSpeed, 
+        linkSpeed,
         isAndroid: Platform.isAndroid,
       );
-      FastLogger.info('Adaptive config initialized: linkSpeed=${linkSpeed}Mbps, chunkSize=${_adaptiveConfig!.chunkSize ~/ (1024*1024)}MB, streams=${_adaptiveConfig!.parallelStreams}', category: 'ADAPTIVE');
+      FastLogger.info(
+        'Adaptive config initialized: linkSpeed=${linkSpeed}Mbps, chunkSize=${_adaptiveConfig!.chunkSize ~/ (1024 * 1024)}MB, streams=${_adaptiveConfig!.parallelStreams}',
+        category: 'ADAPTIVE',
+      );
     }
   }
 
   bool get autoResume => true;
 
-  TransferQueueNotifier get _queue => appProviderContainer.read(transferQueueProvider.notifier);
-  TransferHistoryNotifier get _history => appProviderContainer.read(transferHistoryProvider.notifier);
+  TransferQueueNotifier get _queue =>
+      ServiceRegistry.read(transferQueueProvider.notifier);
+  TransferHistoryNotifier get _history =>
+      ServiceRegistry.read(transferHistoryProvider.notifier);
   bool _receiving = false;
 
   String? customDownloadPath;
-  static GlobalKey<NavigatorState>? navigatorKey;
+  String transferSpeedMode = 'high';
+  static GlobalKey<NavigatorState>? get navigatorKey =>
+      ServiceRegistry.navigatorKey;
   String connectedDeviceName = 'Unknown';
+
+  final DataPlaneMonitor dataPlane = DataPlaneMonitor();
 
   final Map<String, TelemetryNotifier> telemetry = {};
   final Map<String, (Isolate, SendPort?)> _activeSenders = {};
   final Map<String, int> _retryCounts = {};
+  int _lastProgressMs = 0;
+
+  bool get isTransferAdvancing {
+    final hasActive = hasActiveSenders || isReceiving;
+    if (!hasActive) return false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return dataPlane.hasRecentActivity() || (now - _lastProgressMs) < 30000;
+  }
 
   Isolate? _receiverIsolate;
   SendPort? _receiverCmdPort;
@@ -92,16 +132,27 @@ class FileTransferService {
   // ─── RECEIVER ─────────────────────────────────────────────────────────────
 
   Future<void> startReceiver() async {
-    if (_receiving) return;
+    if (_receiving) {
+      updateReceiverConfig();
+      return;
+    }
     _receiving = true;
 
     Directory? dir;
-    if (customDownloadPath != null && customDownloadPath!.isNotEmpty) {
+    final isStaleAndroidDefault =
+        Platform.isAndroid &&
+            (customDownloadPath == '/Downloads/Fastshare' ||
+                customDownloadPath == '/Downloads/FastShare');
+    if (customDownloadPath != null &&
+        customDownloadPath!.isNotEmpty &&
+        !isStaleAndroidDefault) {
       dir = Directory(customDownloadPath!);
     } else {
       if (Platform.isAndroid) {
         final d = Directory('/storage/emulated/0/Download');
-        try { if (!d.existsSync()) d.createSync(recursive: true); } catch (_) {}
+        try {
+          if (!d.existsSync()) d.createSync(recursive: true);
+        } catch (_) {}
         dir = d;
       } else {
         try {
@@ -110,9 +161,15 @@ class FileTransferService {
         dir ??= await getApplicationDocumentsDirectory();
       }
     }
-    final saveDirStr = customDownloadPath != null
-        ? dir.path
-        : p.join(dir.path, 'Fastshare');
+
+    final String saveDirStr;
+    if (customDownloadPath != null &&
+        customDownloadPath!.isNotEmpty &&
+        !isStaleAndroidDefault) {
+      saveDirStr = customDownloadPath!;
+    } else {
+      saveDirStr = p.join(dir.path, 'FastShare');
+    }
 
     final replyPort = ReceivePort();
     final args = ReceiverIsolateArgs(
@@ -133,40 +190,65 @@ class FileTransferService {
         FastLogger.error('Receiver isolate error: $msg', category: 'FILE-RX');
         _receiving = false;
       } else if (msg is ReceiverOfferMsg) {
+        dataPlane.recordActivity(msg.id);
+        _lastProgressMs = DateTime.now().millisecondsSinceEpoch;
         _hasEnoughSpace(msg.size).then((hasSpace) {
           if (!hasSpace) {
-             _showError('Storage Full', 'Not enough storage space to receive "${msg.name}".');
-             _queue.failItem(msg.id);
-             return;
+            _showError(
+              'Storage Full',
+              'Not enough storage space to receive "${msg.name}".',
+            );
+            _queue.failItem(msg.id);
+            return;
           }
-          
-          telemetry[msg.id] = TelemetryNotifier(fileSize: msg.size, initialBytes: 0);
-          BackgroundService().startBackgroundTransfer(msg.name, fileIndex: msg.batchIndex, totalFiles: msg.batchTotal);
-          
+
+          telemetry[msg.id] = TelemetryNotifier(
+            fileSize: msg.size,
+            initialBytes: 0,
+          );
+          BackgroundService().startBackgroundTransfer(
+            msg.name,
+            fileIndex: msg.batchIndex,
+            totalFiles: msg.batchTotal,
+          );
+
           final localFile = File('$saveDirStr/${msg.name}');
-          final existingIdx = appProviderContainer.read(transferQueueProvider).indexWhere((i) => i.id == msg.id);
-          
+          final existingIdx = ServiceRegistry.read(
+            transferQueueProvider,
+          ).indexWhere((i) => i.id == msg.id);
+
           if (existingIdx >= 0) {
-            _queue.updateItemStatus(msg.id, TransferItemStatus.transferring, localFile: localFile);
-          } else {
-            _queue.addItem(TransferItem(
-              id: msg.id, fileName: msg.name, fileSize: msg.size,
-              direction: TransferDirection.receiving,
-              status: TransferItemStatus.transferring,
+            _queue.updateItemStatus(
+              msg.id,
+              TransferItemStatus.transferring,
               localFile: localFile,
-              batchIndex: msg.batchIndex,
-              batchTotal: msg.batchTotal,
-            ));
+            );
+          } else {
+            _queue.addItem(
+              TransferItem(
+                id: msg.id,
+                fileName: msg.name,
+                fileSize: msg.size,
+                direction: TransferDirection.receiving,
+                status: TransferItemStatus.transferring,
+                localFile: localFile,
+                batchIndex: msg.batchIndex,
+                batchTotal: msg.batchTotal,
+              ),
+            );
           }
         });
       } else if (msg is ReceiverTelemetryMsg) {
+        dataPlane.recordActivity(msg.id);
+        _lastProgressMs = DateTime.now().millisecondsSinceEpoch;
         final t = telemetry[msg.id];
         if (t != null) {
           t.updateFromIsolate(msg.bytesDone, msg.speedBps);
-          
+
           if (t.fileSize > 0) {
-            final item = appProviderContainer.read(transferQueueProvider)
-                .cast<TransferItem?>().firstWhere((i) => i?.id == msg.id, orElse: () => null);
+            final item = ServiceRegistry.read(transferQueueProvider)
+                .cast<TransferItem?>()
+                .firstWhere((i) => i?.id == msg.id, orElse: () => null);
             final fileName = item?.fileName ?? 'file';
             BackgroundService().updateProgress(
               fileName: fileName,
@@ -174,23 +256,42 @@ class FileTransferService {
               totalBytes: t.fileSize,
               fileIndex: item?.batchIndex ?? 1,
               totalFiles: item?.batchTotal ?? 1,
+              speedBps: msg.speedBps,
             );
-            _queue.updateProgress(msg.id, msg.bytesDone / t.fileSize, msg.speedBps, msg.bytesDone);
+            _queue.updateProgress(
+              msg.id,
+              msg.bytesDone / t.fileSize,
+              msg.speedBps,
+              msg.bytesDone,
+            );
           }
-          
+
           if (msg.isDone) {
             t.markDone();
             _queue.completeItem(msg.id);
-            final item = appProviderContainer.read(transferQueueProvider).firstWhere((i) => i.id == msg.id, orElse: () => _dummyItem);
-            unawaited(_history.addRecord(TransferRecord(
-              fileName: item.fileName, fileSize: item.fileSize,
-              direction: 'received', deviceName: connectedDeviceName,
-              timestamp: DateTime.now(),
-            )));
-            
-            final queueList = appProviderContainer.read(transferQueueProvider);
-            if (queueList.isNotEmpty && queueList.every((i) => i.status == TransferItemStatus.completed || i.status == TransferItemStatus.failed)) {
-               BackgroundService().showCompletionNotification();
+            final item = ServiceRegistry.read(
+              transferQueueProvider,
+            ).firstWhere((i) => i.id == msg.id, orElse: () => _dummyItem);
+            unawaited(
+              _history.addRecord(
+                TransferRecord(
+                  fileName: item.fileName,
+                  fileSize: item.fileSize,
+                  direction: 'received',
+                  deviceName: connectedDeviceName,
+                  timestamp: DateTime.now(),
+                ),
+              ),
+            );
+
+            final queueList = ServiceRegistry.read(transferQueueProvider);
+            if (queueList.isNotEmpty &&
+                queueList.every(
+                  (i) =>
+                      i.status == TransferItemStatus.completed ||
+                      i.status == TransferItemStatus.failed,
+                )) {
+              BackgroundService().showCompletionNotification();
             }
           } else if (msg.isError) {
             t.markError();
@@ -200,7 +301,10 @@ class FileTransferService {
       }
     });
 
-    FastLogger.info('Background Receiver Isolate active on port $dataPort', category: 'FILE-RX');
+    FastLogger.info(
+      'Background Receiver Isolate active on port $dataPort',
+      category: 'FILE-RX',
+    );
   }
 
   void updateReceiverConfig() {
@@ -209,7 +313,9 @@ class FileTransferService {
         final Directory dir;
         if (Platform.isAndroid) {
           final d = Directory('/storage/emulated/0/Download');
-          try { if (!d.existsSync()) d.createSync(recursive: true); } catch (_) {}
+          try {
+            if (!d.existsSync()) d.createSync(recursive: true);
+          } catch (_) {}
           dir = d;
         } else {
           Directory? d;
@@ -218,21 +324,34 @@ class FileTransferService {
           } catch (_) {}
           dir = d ?? await getApplicationDocumentsDirectory();
         }
-        final saveDirStr = customDownloadPath != null
-            ? customDownloadPath!
-            : p.join(dir.path, 'Fastshare');
-            
-        _receiverCmdPort!.send(ReceiverUpdateConfigMsg(
-          saveDirectory: saveDirStr,
-          autoResumeEnabled: autoResume,
-          sessionToken: sessionToken,
-        ));
+        final isStaleAndroidDefault =
+            Platform.isAndroid &&
+                (customDownloadPath == '/Downloads/Fastshare' ||
+                    customDownloadPath == '/Downloads/FastShare');
+        final String saveDirStr;
+        if (customDownloadPath != null &&
+            customDownloadPath!.isNotEmpty &&
+            !isStaleAndroidDefault) {
+          saveDirStr = customDownloadPath!;
+        } else {
+          saveDirStr = p.join(dir.path, 'FastShare');
+        }
+
+        _receiverCmdPort!.send(
+          ReceiverUpdateConfigMsg(
+            saveDirectory: saveDirStr,
+            autoResumeEnabled: autoResume,
+            sessionToken: sessionToken,
+          ),
+        );
       });
     }
   }
 
   static final _dummyItem = TransferItem(
-    id: 'dummy', fileName: '', fileSize: 1,
+    id: 'dummy',
+    fileName: '',
+    fileSize: 1,
     direction: TransferDirection.receiving,
     status: TransferItemStatus.transferring,
     localFile: File(''),
@@ -250,22 +369,31 @@ class FileTransferService {
     if (_currentPeerIp == null) return;
     if (_activeSenders.isNotEmpty) return; // Strict Sequential Constraint!
 
-    final nextItem = appProviderContainer.read(transferQueueProvider).cast<TransferItem?>().firstWhere(
-      (i) => i!.status == TransferItemStatus.waiting && i.direction == TransferDirection.sending, 
-      orElse: () => null
-    );
+    final nextItem = ServiceRegistry.read(transferQueueProvider)
+        .cast<TransferItem?>()
+        .firstWhere(
+          (i) =>
+              i!.status == TransferItemStatus.waiting &&
+              i.direction == TransferDirection.sending,
+          orElse: () => null,
+        );
 
     if (nextItem == null) {
-      final queueList = appProviderContainer.read(transferQueueProvider);
-      if (queueList.isNotEmpty && queueList.every((i) => i.status == TransferItemStatus.completed || i.status == TransferItemStatus.failed)) {
+      final queueList = ServiceRegistry.read(transferQueueProvider);
+      if (queueList.isNotEmpty &&
+          queueList.every(
+            (i) =>
+                i.status == TransferItemStatus.completed ||
+                i.status == TransferItemStatus.failed,
+          )) {
         BackgroundService().showCompletionNotification();
       }
       return;
     }
 
     BackgroundService().startBackgroundTransfer(
-      'Sending ${nextItem.fileName}', 
-      fileIndex: nextItem.batchIndex, 
+      'Sending ${nextItem.fileName}',
+      fileIndex: nextItem.batchIndex,
       totalFiles: nextItem.batchTotal,
       initialProgress: nextItem.bytesTransferred,
       initialMax: nextItem.fileSize,
@@ -280,6 +408,11 @@ class FileTransferService {
       return;
     }
     final fileSize = item.localFile!.lengthSync();
+    _queue.updateItemStatus(item.id, TransferItemStatus.transferring);
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _lastProgressMs = now;
+    dataPlane.recordActivity(item.id);
 
     telemetry[item.id] ??= TelemetryNotifier(fileSize: fileSize);
     telemetry[item.id]!.setState(TelemetryState.active);
@@ -311,6 +444,8 @@ class FileTransferService {
       if (msg is SendPort) {
         _activeSenders[item.id] = (isolate, msg);
       } else if (msg is SenderTelemetry) {
+        dataPlane.recordActivity(msg.fileId);
+        _lastProgressMs = DateTime.now().millisecondsSinceEpoch;
         final notifier = telemetry[msg.fileId];
         if (notifier == null) return;
         if (msg.isDone) {
@@ -318,36 +453,23 @@ class FileTransferService {
           _queue.completeItem(item.id);
           _activeSenders.remove(item.id);
           _retryCounts.remove(item.id);
+          dataPlane.remove(item.id);
           replyPort.close();
-          unawaited(_history.addRecord(TransferRecord(
-            fileName: item.fileName,
-            fileSize: fileSize,
-            direction: 'sent',
-            deviceName: connectedDeviceName,
-            timestamp: DateTime.now(),
-          )));
+          unawaited(
+            _history.addRecord(
+              TransferRecord(
+                fileName: item.fileName,
+                fileSize: fileSize,
+                direction: 'sent',
+                deviceName: connectedDeviceName,
+                timestamp: DateTime.now(),
+              ),
+            ),
+          );
           processQueue();
         } else if (msg.isError) {
-          // Controlled Retry Engine (Max 3 retries with exponential backoff)
-          final currentRetries = _retryCounts[item.id] ?? 0;
-          if (currentRetries < 3) {
-            _retryCounts[item.id] = currentRetries + 1;
-            final backoffSec = (1 << currentRetries); // 1s, 2s, 4s
-            FastLogger.warning('Retrying file transfer "${item.fileName}" (${currentRetries + 1}/3) after ${backoffSec}s backoff', category: 'FILE-TX');
-            _activeSenders.remove(item.id);
-            replyPort.close();
-            Future.delayed(Duration(seconds: backoffSec), () {
-              _sendSingleFile(peerIp, item);
-            });
-          } else {
-            FastLogger.error('File transfer "${item.fileName}" failed after 3 retries', category: 'FILE-TX');
-            notifier.markError();
-            _queue.failItem(item.id);
-            _activeSenders.remove(item.id);
-            _retryCounts.remove(item.id);
-            replyPort.close();
-            processQueue();
-          }
+          replyPort.close();
+          _retrySender(peerIp, item);
         } else {
           notifier.updateFromIsolate(msg.bytesDone, msg.speedBps);
           if (fileSize > 0) {
@@ -357,12 +479,63 @@ class FileTransferService {
               totalBytes: fileSize,
               fileIndex: item.batchIndex,
               totalFiles: item.batchTotal,
+              speedBps: msg.speedBps,
             );
-            _queue.updateProgress(item.id, msg.bytesDone / fileSize, msg.speedBps, msg.bytesDone);
+            _queue.updateProgress(
+              item.id,
+              msg.bytesDone / fileSize,
+              msg.speedBps,
+              msg.bytesDone,
+            );
           }
         }
       }
     });
+  }
+
+  void _retrySender(String peerIp, TransferItem item) {
+    final entry = _activeSenders.remove(item.id);
+    if (entry != null) {
+      try {
+        entry.$2?.send(SenderCmd.cancel);
+        entry.$1.kill(priority: Isolate.immediate);
+      } catch (_) {}
+    }
+
+    final currentRetries = _retryCounts[item.id] ?? 0;
+    if (currentRetries < 3) {
+      _retryCounts[item.id] = currentRetries + 1;
+      final backoffSec = (currentRetries == 0)
+          ? 1
+          : (currentRetries == 1 ? 2 : 4);
+
+      FastLogger.warning(
+        'Retrying file transfer "${item.fileName}" (${currentRetries + 1}/3) after ${backoffSec}s backoff',
+        category: 'FILE-TX',
+      );
+
+      try {
+        AppConnection().sendTransferControl('RESET_FILE', item.id);
+      } catch (_) {}
+
+      Future.delayed(Duration(seconds: backoffSec), () {
+        final currentItem = _queue.getItem(item.id) ?? item;
+        if (!currentItem.isCancelled && !currentItem.isPaused) {
+          _sendSingleFile(peerIp, currentItem);
+        }
+      });
+    } else {
+      FastLogger.error(
+        'File transfer "${item.fileName}" failed after 3 retries',
+        category: 'FILE-TX',
+      );
+      telemetry[item.id]?.markError();
+      _queue.failItem(item.id);
+      _activeSenders.remove(item.id);
+      _retryCounts.remove(item.id);
+      dataPlane.remove(item.id);
+      processQueue();
+    }
   }
 
   void pauseSender(String itemId) {
@@ -393,7 +566,33 @@ class FileTransferService {
     telemetry[itemId]?.markError();
     _queue.cancelItem(itemId);
     _retryCounts.remove(itemId);
+    dataPlane.remove(itemId);
+    BackgroundService().stopBackgroundTransfer();
     processQueue();
+  }
+
+  void cancelReceiver(String itemId) {
+    if (_receiverCmdPort != null) {
+      _receiverCmdPort!.send(ReceiverCancelMsg(itemId));
+    }
+    telemetry[itemId]?.markError();
+    _queue.cancelItem(itemId);
+    BackgroundService().stopBackgroundTransfer();
+  }
+
+  void cancelTransfer(String itemId) {
+    cancelSender(itemId);
+    cancelReceiver(itemId);
+  }
+
+  void pauseTransfer(String itemId) {
+    pauseSender(itemId);
+    _queue.pauseItem(itemId);
+  }
+
+  void resumeTransfer(String itemId) {
+    resumeSender(itemId);
+    _queue.resumeItem(itemId);
   }
 
   void forceRetrySender(String itemId) {
@@ -404,11 +603,21 @@ class FileTransferService {
         entry.$1.kill(priority: Isolate.immediate);
       } catch (_) {}
     }
+    telemetry.remove(itemId);
     _retryCounts.remove(itemId);
+    dataPlane.remove(itemId);
     _queue.retryItem(itemId);
     if (_currentPeerIp != null) {
       processQueue();
     }
+  }
+
+  void resetReceiverForRetry(String itemId) {
+    if (_receiverCmdPort != null) {
+      _receiverCmdPort!.send(ReceiverResetMsg(itemId));
+    }
+    telemetry.remove(itemId);
+    _queue.retryItem(itemId);
   }
 
   void pauseAllSenders() {
@@ -423,14 +632,15 @@ class FileTransferService {
     _receiverCmdPort = null;
     _receiverReplySub?.cancel();
     _receiverReplySub = null;
-    
+
     Future.delayed(const Duration(milliseconds: 200), () {
-       _receiverIsolate?.kill(priority: Isolate.immediate);
-       _receiverIsolate = null;
+      _receiverIsolate?.kill(priority: Isolate.immediate);
+      _receiverIsolate = null;
     });
   }
 
   void stopAllSenders() {
+    dataPlane.clear();
     for (final entry in _activeSenders.values) {
       try {
         entry.$2?.send(SenderCmd.cancel);
@@ -441,11 +651,15 @@ class FileTransferService {
   }
 
   bool get isReceiving => _receiving;
+  bool get hasActiveSenders => _activeSenders.isNotEmpty;
 
   Future<bool> _hasEnoughSpace(int bytes) async {
     if (!Platform.isAndroid) return true;
     try {
-      final space = await getStorageSpace(lowOnSpaceThreshold: 200 * 1024 * 1024, fractionDigits: 2);
+      final space = await getStorageSpace(
+        lowOnSpaceThreshold: 200 * 1024 * 1024,
+        fractionDigits: 2,
+      );
       return space.free >= bytes;
     } catch (e) {
       FastLogger.warning('Storage check failed: $e', category: 'STORAGE');
@@ -462,10 +676,19 @@ class FileTransferService {
       builder: (dialogCtx) => AlertDialog(
         backgroundColor: Theme.of(dialogCtx).scaffoldBackgroundColor,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Text(title, style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
+        title: Text(
+          title,
+          style: const TextStyle(
+            fontWeight: FontWeight.bold,
+            color: Colors.red,
+          ),
+        ),
         content: Text(message),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogCtx), child: const Text('OK')),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx),
+            child: const Text('OK'),
+          ),
         ],
       ),
     );

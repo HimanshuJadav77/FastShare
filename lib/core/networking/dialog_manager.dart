@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:wifi_ftp/core/utilities/fast_logger.dart';
+import 'package:fastshare/core/utilities/fast_logger.dart';
 
 /// Centralized manager ensuring popups (receive request, disconnect prompt, overwrite, cancel)
 /// cannot stack repeatedly or duplicate during rapid network/UI events.

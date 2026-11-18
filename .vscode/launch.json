@@ -6,18 +6,18 @@
     "configurations": [
     
         {
-            "name": "wifi_ftp",
+            "name": "fastshare",
             "request": "launch",
             "type": "dart"
         },
         {
-            "name": "wifi_ftp (profile mode)",
+            "name": "fastshare (profile mode)",
             "request": "launch",
             "type": "dart",
             "flutterMode": "profile"
         },
         {
-            "name": "wifi_ftp (release mode)",
+            "name": "fastshare (release mode)",
             "request": "launch",
             "type": "dart",
             "flutterMode": "release"

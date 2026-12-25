@@ -89,5 +89,26 @@ void main() {
       expect(config.receiverHighWaterMark, greaterThanOrEqualTo(32 * 1024 * 1024));
       expect(config.receiverLowWaterMark, equals(8 * 1024 * 1024));
     });
+
+    test('forMeasuredThroughput scales down on weak hotspot and scales up on fast router', () {
+      const lockedChunk = 4 * 1024 * 1024;
+      final weak = AdaptiveTransferConfig.forMeasuredThroughput(
+        5 * 1024 * 1024,
+        lockedChunkSize: lockedChunk,
+        isAndroid: true,
+      );
+      expect(weak.chunkSize, equals(lockedChunk));
+      expect(weak.parallelStreams, equals(1));
+      expect(weak.flushInterval, equals(lockedChunk));
+
+      final fast = AdaptiveTransferConfig.forMeasuredThroughput(
+        42 * 1024 * 1024,
+        lockedChunkSize: lockedChunk,
+        isAndroid: false,
+      );
+      expect(fast.chunkSize, equals(lockedChunk));
+      expect(fast.parallelStreams, equals(4));
+      expect(fast.flushInterval, greaterThanOrEqualTo(16 * 1024 * 1024));
+    });
   });
 }

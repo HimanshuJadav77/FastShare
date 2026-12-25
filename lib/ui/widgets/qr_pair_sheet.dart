@@ -624,7 +624,7 @@ class _QrPairSheetState extends ConsumerState<QrPairSheet>
               ),
               onPressed: () {
                 Navigator.pop(context);
-                ref.read(navigationIndexProvider.notifier).setIndex(1);
+                ref.read(navigationIndexProvider.notifier).setIndex(0);
               },
             ),
           ),

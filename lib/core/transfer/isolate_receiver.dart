@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -124,6 +125,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
 
   // Indexes of chunks already written, per file (idempotent write accounting)
   final receivedChunks = <String, Set<int>>{};
+  final contiguousChunks = <String, int>{};
 
   final telemetryBytes = <String, int>{};
   final telemetryWindow = <String, List<(int, int)>>{};
@@ -145,6 +147,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
     filePaths.remove(id);
     fileChunkSizes.remove(id);
     receivedChunks.remove(id);
+    contiguousChunks.remove(id);
     final bytesSoFar = telemetryBytes.remove(id) ?? 0;
     telemetryWindow.remove(id);
     telemetryLastMs.remove(id);
@@ -189,6 +192,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
     final destPath = filePaths.remove(id);
     final chunkSize = fileChunkSizes.remove(id) ?? ProtocolConstants.chunkSize;
     final chunks = receivedChunks.remove(id);
+    contiguousChunks.remove(id);
     telemetryWindow.remove(id);
     telemetryLastMs.remove(id);
 
@@ -287,7 +291,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
     socket.setOption(SocketOption.tcpNoDelay, true);
     socket.done.catchError((_) {});
 
-    final buffer = <Uint8List>[];
+    final buffer = Queue<Uint8List>();
     int bufLen = 0;
 
     String? activeFileId;
@@ -347,14 +351,17 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
             final remaining = chunkExpected - payloadReceived;
             final take = data.length <= remaining ? data.length : remaining;
 
-            payloadBuf.add(data.sublist(0, take));
+            payloadBuf.add(
+              take == data.length ? data : Uint8List.sublistView(data, 0, take),
+            );
             payloadReceived += take;
 
             if (data.length <= remaining) {
-              buffer.removeAt(0);
+              buffer.removeFirst();
               bufLen -= data.length;
             } else {
-              buffer[0] = data.sublist(take);
+              buffer.removeFirst();
+              buffer.addFirst(Uint8List.sublistView(data, take));
               bufLen -= take;
             }
 
@@ -415,6 +422,7 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
               // Sequential positioned write directly to destination file
               try {
                 await enqueueVerifiedWrite(thisId, raf, writeOffset, payload);
+                fileLastActive[thisId] = DateTime.now().millisecondsSinceEpoch;
               } catch (e) {
                 FastLogger.error('Disk write error on $thisId: $e', category: 'RECEIVER');
                 await failFile(thisId, reason: 'disk_write');
@@ -426,8 +434,15 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
               if (indexes.add(thisIndex)) {
                 telemetryBytes[thisId] = (telemetryBytes[thisId] ?? 0) + payload.length;
               }
+              var contiguous = contiguousChunks[thisId] ?? 0;
+              final prevContiguous = contiguous;
+              while (indexes.contains(contiguous)) {
+                contiguous++;
+              }
+              contiguousChunks[thisId] = contiguous;
               final bytesDone = telemetryBytes[thisId]!;
               final totalSize = fileSizes[thisId] ?? 0;
+              final thisChunkSize = fileChunkSizes[thisId] ?? args.chunkSize;
 
               resetChunkState();
 
@@ -445,21 +460,20 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
                 }
 
                 if (nowMs - lastMs >= 250) {
-                  int contiguous = 0;
-                  while (indexes.contains(contiguous)) {
-                    contiguous++;
-                  }
-                  final destPath = filePaths[thisId];
-                  if (destPath != null) {
-                    try {
-                      final meta = File('$destPath.fsmeta');
-                      meta.writeAsStringSync(jsonEncode({
-                        'id': thisId,
-                        'size': totalSize,
-                        'chunk_size': fileChunkSizes[thisId] ?? args.chunkSize,
-                        'contiguous_chunks': contiguous,
-                      }));
-                    } catch (_) {}
+                  // Only persist .fsmeta resume state for multi-chunk files when contiguous advances
+                  if (totalSize > thisChunkSize && contiguous > prevContiguous) {
+                    final destPath = filePaths[thisId];
+                    if (destPath != null) {
+                      try {
+                        final meta = File('$destPath.fsmeta');
+                        unawaited(meta.writeAsString(jsonEncode({
+                          'id': thisId,
+                          'size': totalSize,
+                          'chunk_size': thisChunkSize,
+                          'contiguous_chunks': contiguous,
+                        })));
+                      } catch (_) {}
+                    }
                   }
 
                   double speedBps = 0;
@@ -502,19 +516,21 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
 
             int toConsume = nl + 1;
             while (toConsume > 0 && buffer.isNotEmpty) {
-              if (buffer.first.length <= toConsume) {
-                toConsume -= buffer.first.length;
-                bufLen -= buffer.first.length;
-                buffer.removeAt(0);
+              final first = buffer.first;
+              if (first.length <= toConsume) {
+                toConsume -= first.length;
+                bufLen -= first.length;
+                buffer.removeFirst();
               } else {
-                buffer[0] = buffer.first.sublist(toConsume);
+                buffer.removeFirst();
+                buffer.addFirst(Uint8List.sublistView(first, toConsume));
                 bufLen -= toConsume;
                 toConsume = 0;
               }
             }
 
             try {
-              final rawJson = String.fromCharCodes(hBytes);
+              final rawJson = utf8.decode(hBytes, allowMalformed: true);
               final validated = InputValidator.validateControlMessage(rawJson);
               if (validated == null) continue;
 
@@ -682,17 +698,20 @@ Future<void> isolateReceiverEntry(ReceiverIsolateArgs args) async {
                   receivedChunks[id] = <int>{
                     for (int i = 0; i < startChunk; i++) i,
                   };
+                  contiguousChunks[id] = startChunk;
                   telemetryBytes[id] = startChunk * senderChunkSize;
                   args.replyPort.send(ReceiverOfferMsg(id, name, size, bIndex, bTotal));
 
-                  try {
-                    metaFile.writeAsStringSync(jsonEncode({
-                      'id': id,
-                      'size': size,
-                      'chunk_size': senderChunkSize,
-                      'contiguous_chunks': startChunk,
-                    }));
-                  } catch (_) {}
+                  if (size > senderChunkSize) {
+                    try {
+                      unawaited(metaFile.writeAsString(jsonEncode({
+                        'id': id,
+                        'size': size,
+                        'chunk_size': senderChunkSize,
+                        'contiguous_chunks': startChunk,
+                      })));
+                    } catch (_) {}
+                  }
                 }
 
                 socket.write(

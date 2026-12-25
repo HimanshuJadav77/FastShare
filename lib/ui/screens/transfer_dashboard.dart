@@ -297,7 +297,7 @@ class _TransferDashboardState extends ConsumerState<TransferDashboard>
                   )
                 : AppAnimations.scaleOnTap(
                     onTap: () {
-                      ref.read(navigationIndexProvider.notifier).setIndex(1);
+                      ref.read(navigationIndexProvider.notifier).setIndex(0);
                     },
                     child: Container(
                       margin: const EdgeInsets.only(right: 4),

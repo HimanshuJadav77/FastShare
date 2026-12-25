@@ -6,11 +6,8 @@ import 'package:fastshare/core/providers.dart';
 import 'package:fastshare/core/transfer/share_intent_service.dart';
 import 'package:fastshare/ui/theme/app_theme.dart';
 import 'package:fastshare/ui/screens/home_screen.dart';
-import 'package:fastshare/ui/screens/discovery_screen.dart';
 import 'package:fastshare/ui/screens/transfer_dashboard.dart';
-import 'package:fastshare/ui/screens/history_screen.dart';
 import 'package:fastshare/ui/screens/settings_screen.dart';
-import 'package:fastshare/ui/widgets/shared/fast_share_logo.dart';
 
 class NavigationIndexNotifier extends Notifier<int> {
   @override
@@ -52,7 +49,7 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
     if (conn.isConnected) {
       ref
           .read(navigationIndexProvider.notifier)
-          .setIndex(2); // Transfer Dashboard
+          .setIndex(1); // Transfers
       final result = await ref.read(sendFilesUseCaseProvider).call(paths);
       if (!mounted) return;
       result.when(
@@ -62,7 +59,7 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
         error: (f) => context.showAppSnackBar(f.message, isError: true),
       );
     } else {
-      ref.read(navigationIndexProvider.notifier).setIndex(1); // Radar Discovery
+      ref.read(navigationIndexProvider.notifier).setIndex(0); // Share
       context.showAppSnackBar(
         '${paths.length} Files Ready. Connect Device First.',
       );
@@ -96,9 +93,7 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
 
     const pages = <Widget>[
       HomeScreen(),
-      DiscoveryScreen(),
       TransferDashboard(),
-      HistoryScreen(),
       SettingsScreen(),
     ];
 
@@ -117,30 +112,20 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
                   ref.read(navigationIndexProvider.notifier).setIndex(index);
                 },
                 labelType: NavigationRailLabelType.none,
-                leading: const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 16),
-                  child: FastShareLogo(size: 42, showGlow: true),
+                leading: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  child: Icon(Icons.bolt_rounded, color: ext.primaryOrange, size: 32),
                 ),
                 destinations: const [
                   NavigationRailDestination(
                     icon: Icon(Icons.home_outlined),
                     selectedIcon: Icon(Icons.home_rounded),
-                    label: Text('Home'),
-                  ),
-                  NavigationRailDestination(
-                    icon: Icon(Icons.radar_outlined),
-                    selectedIcon: Icon(Icons.radar_rounded),
-                    label: Text('Radar'),
+                    label: Text('Share'),
                   ),
                   NavigationRailDestination(
                     icon: Icon(Icons.swap_vertical_circle_outlined),
                     selectedIcon: Icon(Icons.swap_vertical_circle_rounded),
-                    label: Text('Transfer'),
-                  ),
-                  NavigationRailDestination(
-                    icon: Icon(Icons.history_outlined),
-                    selectedIcon: Icon(Icons.history_rounded),
-                    label: Text('History'),
+                    label: Text('Transfers'),
                   ),
                   NavigationRailDestination(
                     icon: Icon(Icons.tune_outlined),
@@ -209,13 +194,18 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
     const double barHeight = 62.0;
     const double innerPadding = 5.0;
     const double indicatorHeight = barHeight - (innerPadding * 2); // 52.0dp
+    const double itemWidth = 72.0;
+    final double barWidth = (_destinations.length * itemWidth) + (innerPadding * 2);
 
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
-        child: Container(
-          height: barHeight,
+        padding: const EdgeInsets.only(bottom: 14),
+        child: Center(
+          heightFactor: 1.0,
+          child: Container(
+            width: barWidth,
+            height: barHeight,
           decoration: BoxDecoration(
             color: const Color(0xF2121217),
             borderRadius: BorderRadius.circular(100),
@@ -326,6 +316,7 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -347,7 +338,7 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
               child: Row(
                 children: [
-                  const FastShareLogo(size: 42, showGlow: true),
+                  Icon(Icons.bolt_rounded, color: ext.primaryOrange, size: 32),
                   const SizedBox(width: 14),
                   Expanded(
                     child: Column(
@@ -379,7 +370,7 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
               ref,
               index: 0,
               currentIndex: currentIndex,
-              title: 'Home',
+              title: 'Share',
               icon: Icons.home_outlined,
               selectedIcon: Icons.home_rounded,
               ext: ext,
@@ -389,17 +380,7 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
               ref,
               index: 1,
               currentIndex: currentIndex,
-              title: 'Radar',
-              icon: Icons.radar_outlined,
-              selectedIcon: Icons.radar_rounded,
-              ext: ext,
-            ),
-            _buildDrawerTile(
-              context,
-              ref,
-              index: 2,
-              currentIndex: currentIndex,
-              title: 'Transfer',
+              title: 'Transfers',
               icon: Icons.swap_vertical_circle_outlined,
               selectedIcon: Icons.swap_vertical_circle_rounded,
               ext: ext,
@@ -407,17 +388,7 @@ class _AdaptiveScaffoldState extends ConsumerState<AdaptiveScaffold> {
             _buildDrawerTile(
               context,
               ref,
-              index: 3,
-              currentIndex: currentIndex,
-              title: 'History',
-              icon: Icons.history_outlined,
-              selectedIcon: Icons.history_rounded,
-              ext: ext,
-            ),
-            _buildDrawerTile(
-              context,
-              ref,
-              index: 4,
+              index: 2,
               currentIndex: currentIndex,
               title: 'Settings',
               icon: Icons.tune_outlined,
@@ -531,22 +502,12 @@ const _destinations = [
   _NavDestination(
     icon: Icons.home_outlined,
     selectedIcon: Icons.home_rounded,
-    tooltip: 'Home',
-  ),
-  _NavDestination(
-    icon: Icons.radar_outlined,
-    selectedIcon: Icons.radar_rounded,
-    tooltip: 'Radar',
+    tooltip: 'Share',
   ),
   _NavDestination(
     icon: Icons.swap_vertical_circle_outlined,
     selectedIcon: Icons.swap_vertical_circle_rounded,
-    tooltip: 'Transfer',
-  ),
-  _NavDestination(
-    icon: Icons.history_outlined,
-    selectedIcon: Icons.history_rounded,
-    tooltip: 'History',
+    tooltip: 'Transfers',
   ),
   _NavDestination(
     icon: Icons.tune_outlined,

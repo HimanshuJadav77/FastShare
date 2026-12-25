@@ -1,19 +1,17 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:fastshare/core/data/models/device_model.dart';
 import 'package:fastshare/core/networking/app_connection.dart' as app;
 import 'package:fastshare/core/providers.dart';
 import 'package:fastshare/core/utilities/permission_helper.dart';
 import 'package:fastshare/ui/theme/app_theme.dart';
-import 'package:fastshare/ui/theme/app_animations.dart';
 import 'package:fastshare/ui/adaptive/adaptive_scaffold.dart';
+import 'package:fastshare/ui/screens/discovery_screen.dart';
 import 'package:fastshare/ui/adaptive/adaptive_file_picker.dart';
 import 'package:fastshare/ui/widgets/fs_app_bar.dart';
 import 'package:fastshare/ui/widgets/qr_pair_sheet.dart';
 import 'package:fastshare/ui/widgets/shared/connection_status_badge.dart';
 import 'package:fastshare/ui/widgets/shared/confirm_disconnect_dialog.dart';
-import 'package:fastshare/ui/widgets/shared/section_header.dart';
 
 /// Minimalist, unslopped Home Screen for FastShare.
 /// Features a unified FsAppBar with platform-aware device icon,
@@ -49,7 +47,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     final conn = ref.read(appConnectionProvider);
     if (!conn.isConnected) {
       await _checkPermissions();
-      ref.read(navigationIndexProvider.notifier).setIndex(1);
+      ref.read(navigationIndexProvider.notifier).setIndex(0);
       if (context.mounted) {
         context.showAppSnackBar('Connect Device First');
       }
@@ -62,7 +60,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       if (context.mounted) {
         result.when(
           success: (count) {
-            ref.read(navigationIndexProvider.notifier).setIndex(2);
+            ref.read(navigationIndexProvider.notifier).setIndex(1);
             context.showAppSnackBar('Sending $count ${count == 1 ? "File" : "Files"}');
           },
           error: (f) => context.showAppSnackBar(f.message, isError: true),
@@ -245,40 +243,122 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             child: Center(
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: isDesktop ? 920 : double.infinity),
-                child: ListView(
-                  physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+                child: Padding(
                   padding: EdgeInsets.symmetric(
                     horizontal: isDesktop ? 32 : 18,
-                    vertical: 14,
                   ).copyWith(
-                    top: FsAppBar.bodyTopPadding(context) - MediaQuery.paddingOf(context).top + 4,
-                    bottom: isDesktop ? 40 : 96,
+                    top: FsAppBar.bodyTopPadding(context) - MediaQuery.paddingOf(context).top + 8,
+                    bottom: isDesktop ? 24 : 88,
                   ),
-                  children: [
-                    // ── Active Connected Device Session Card (if connected) ──
-                    if (isConnected && connectedDevice != null) ...[
-                      _buildActiveSessionCard(context, ref, connection, connectedDevice, ext),
-                      const SizedBox(height: 16),
+                  child: Column(
+                    children: [
+                      // ── Active Connected Device ListTile Container (compact) ──
+                      if (isConnected && connectedDevice != null) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                ext.primaryOrange.withValues(alpha: 0.14),
+                                const Color(0xFF111115),
+                              ],
+                              begin: Alignment.centerLeft,
+                              end: Alignment.centerRight,
+                            ),
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(
+                              color: ext.primaryOrange.withValues(alpha: 0.45),
+                              width: 1.0,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: ext.primaryOrange.withValues(alpha: 0.10),
+                                blurRadius: 16,
+                                offset: const Offset(0, 4),
+                              ),
+                            ],
+                          ),
+                          child: ListTile(
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                            leading: Container(
+                              width: 42,
+                              height: 42,
+                              decoration: BoxDecoration(
+                                color: ext.primaryOrange.withValues(alpha: 0.18),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Icon(
+                                connectedDevice.deviceType == 'pc' ||
+                                        connectedDevice.deviceType == 'windows' ||
+                                        connectedDevice.deviceType == 'macos'
+                                    ? Icons.laptop_mac_rounded
+                                    : Icons.smartphone_rounded,
+                                color: ext.primaryOrange,
+                                size: 22,
+                              ),
+                            ),
+                            title: Text(
+                              connectedDevice.deviceName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                            subtitle: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    color: ext.success,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  'Connected',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: ext.success,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  icon: Icon(Icons.send_rounded, color: ext.primaryOrange),
+                                  tooltip: 'Send Files',
+                                  onPressed: () => _handleQuickSend(context),
+                                ),
+                                IconButton(
+                                  icon: Icon(Icons.close_rounded, color: ext.danger),
+                                  tooltip: 'Disconnect',
+                                  onPressed: () => ConfirmDisconnectDialog.show(
+                                    context,
+                                    deviceName: connectedDevice.deviceName,
+                                    onDisconnect: () => connection.disconnect(),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                      ],
+
+                      // ── Centered Radar Scanner + Nearby Devices List ──
+                      const Expanded(
+                        child: DiscoveryScreen(embedded: true),
+                      ),
                     ],
-
-                    // ── TWO Action Containers: Scan & QR Code ──
-                    _buildTwoActionPanels(context, ref, ext, isDesktop),
-
-                    const SizedBox(height: 16),
-
-                    // ── Recent Device (if available) ──
-                    if (settings.lastDeviceName != null && settings.lastDeviceName!.isNotEmpty) ...[
-                      const SectionHeader(title: 'Device'),
-                      const SizedBox(height: 6),
-                      _buildRecentDeviceCard(context, ref, settings.lastDeviceName!, ext),
-                      const SizedBox(height: 16),
-                    ],
-
-                    // ── Storage Destination ──
-                    const SectionHeader(title: 'Storage'),
-                    const SizedBox(height: 6),
-                    _buildStorageCard(context, ref, settings.downloadPath, ext),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -304,436 +384,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                 ),
               ),
             ),
-            trailing: ConnectionStatusBadge(
-              isConnected: isConnected,
-              connectedDevice: connectedDevice,
-              connectedCount: connectedDevices.length,
-              isScanning: isScanning,
-              onTap: connectedDevices.length > 1
-                  ? () => _showConnectedDevicesModal(context, connection)
-                  : null,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildActiveSessionCard(
-    BuildContext context,
-    WidgetRef ref,
-    app.AppConnection connection,
-    DeviceModel device,
-    AppThemeExtension ext,
-  ) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: const Color(0xFF111115),
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: ext.success.withValues(alpha: 0.35), width: 1.2),
-        boxShadow: [
-          BoxShadow(
-            color: ext.success.withValues(alpha: 0.08),
-            blurRadius: 24,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: ext.success,
-                      boxShadow: [
-                        BoxShadow(color: ext.success, blurRadius: 6, spreadRadius: 1),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Connected',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.8,
-                      color: ext.success,
-                    ),
-                  ),
-                ],
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.06),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.shield_outlined, size: 12, color: ext.success),
-                    const SizedBox(width: 4),
-                    Text(
-                      'Secure',
-                      style: TextStyle(
-                        color: ext.textMuted,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Text(
-            device.deviceName,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 20,
-              fontWeight: FontWeight.w800,
-              letterSpacing: -0.4,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            'Ready To Share',
-            style: TextStyle(
-              color: ext.textMuted,
-              fontSize: 12,
-            ),
-          ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: ext.primaryOrange,
-                    foregroundColor: Colors.white,
-                    elevation: 0,
-                    minimumSize: const Size.fromHeight(44),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  icon: const Icon(Icons.file_upload_outlined, size: 18),
-                  label: const Text(
-                    'Send',
-                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-                  ),
-                  onPressed: () => _handleQuickSend(context),
-                ),
-              ),
-              const SizedBox(width: 12),
-              OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: ext.danger,
-                  side: BorderSide(color: ext.danger.withValues(alpha: 0.4), width: 0.8),
-                  minimumSize: const Size(100, 44),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                ),
-                onPressed: () {
-                  ConfirmDisconnectDialog.show(
-                    context,
-                    deviceName: device.deviceName,
-                    onDisconnect: () => connection.disconnect(),
-                  );
-                },
-                child: const Text(
-                  'Disconnect',
-                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// Exactly TWO action containers: Scan & QR Code (Receive), perfectly aligned.
-  Widget _buildTwoActionPanels(
-    BuildContext context,
-    WidgetRef ref,
-    AppThemeExtension ext,
-    bool isDesktop,
-  ) {
-    final cardScan = Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF111115),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0x1FFFFFFF), width: 0.8),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: ext.primaryOrange.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(Icons.radar_rounded, color: ext.primaryOrange, size: 20),
-              ),
-              const SizedBox(width: 10),
-              const Expanded(
-                child: Text(
-                  'Scan',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Text(
-            'Find Nearby Devices',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: ext.textMuted, height: 1.3),
-          ),
-          const SizedBox(height: 14),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: ext.primaryOrange,
-                foregroundColor: Colors.white,
-                elevation: 0,
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-              onPressed: () async {
-                await _checkPermissions();
-                ref.read(navigationIndexProvider.notifier).setIndex(1); // Jump to Radar
-              },
-              child: const Text(
-                'Scan',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    final cardQr = Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF111115),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0x1FFFFFFF), width: 0.8),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.08),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: const Icon(Icons.qr_code_2_rounded, color: Colors.white, size: 20),
-              ),
-              const SizedBox(width: 10),
-              const Expanded(
-                child: Text(
-                  'QR Code',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Text(
-            'Receive Via QR Code',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: ext.textMuted, height: 1.3),
-          ),
-          const SizedBox(height: 14),
-          SizedBox(
-            width: double.infinity,
-            child: OutlinedButton(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: Colors.white,
-                side: const BorderSide(color: Color(0x26FFFFFF), width: 0.8),
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-              onPressed: () => QrPairSheet.show(context),
-              child: const Text(
-                'QR Code',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(child: cardScan),
-        SizedBox(width: isDesktop ? 16 : 10),
-        Expanded(child: cardQr),
-      ],
-    );
-  }
-
-  Widget _buildRecentDeviceCard(
-    BuildContext context,
-    WidgetRef ref,
-    String lastDeviceName,
-    AppThemeExtension ext,
-  ) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF111115),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0x1FFFFFFF), width: 0.8),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: ext.primaryOrange.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(Icons.devices_rounded, color: ext.primaryOrange, size: 20),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  lastDeviceName,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white,
-                  ),
+                IconButton(
+                  icon: const Icon(Icons.qr_code_2_rounded, color: Colors.white),
+                  tooltip: 'QR Code',
+                  onPressed: () => QrPairSheet.show(context),
                 ),
-                Text(
-                  'Paired Device',
-                  style: TextStyle(fontSize: 11, color: ext.textMuted),
+                const SizedBox(width: 6),
+                ConnectionStatusBadge(
+                  isConnected: isConnected,
+                  connectedDevice: connectedDevice,
+                  connectedCount: connectedDevices.length,
+                  isScanning: isScanning,
+                  onTap: connectedDevices.length > 1
+                      ? () => _showConnectedDevicesModal(context, connection)
+                      : null,
                 ),
               ],
             ),
           ),
-          Semantics(
-            button: true,
-            label: 'Connect To $lastDeviceName',
-            child: AppAnimations.scaleOnTap(
-              onTap: () {
-                ref.read(navigationIndexProvider.notifier).setIndex(1);
-              },
-              child: Container(
-                constraints: const BoxConstraints(minWidth: 48, minHeight: 44),
-                alignment: Alignment.center,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: ext.primaryOrange.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Text(
-                  'Connect',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: ext.primaryOrange,
-                  ),
-                ),
-              ),
-            ),
-          ),
         ],
       ),
     );
   }
 
-  Widget _buildStorageCard(
-    BuildContext context,
-    WidgetRef ref,
-    String downloadPath,
-    AppThemeExtension ext,
-  ) {
-    return Semantics(
-      button: true,
-      label: 'Save Path: $downloadPath. Tap To Change.',
-      child: AppAnimations.scaleOnTap(
-        onTap: () {
-          ref.read(navigationIndexProvider.notifier).setIndex(4); // Settings Screen
-        },
-        child: Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: const Color(0xFF111115),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: const Color(0x1FFFFFFF), width: 0.8),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.06),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: const Icon(Icons.folder_outlined, color: Colors.white70, size: 20),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Save Path',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      downloadPath,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: ext.textMuted),
-                    ),
-                  ],
-                ),
-              ),
-              Icon(Icons.chevron_right_rounded, color: ext.textMuted, size: 20),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 }

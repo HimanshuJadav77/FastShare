@@ -11,6 +11,16 @@ abstract class AdaptiveFilePicker {
     }
   }
 
+  /// Picks a single folder path to safely transfer large batches (e.g. 5000+ files)
+  /// without hitting Android's 1MB Binder IPC or cache OOM limits.
+  static Future<List<String>?> pickFolder() async {
+    final dirPath = await FilePicker.platform.getDirectoryPath();
+    if (dirPath != null && dirPath.isNotEmpty) {
+      return [dirPath];
+    }
+    return null;
+  }
+
   static Future<List<String>?> _pickFilesAndroid(BuildContext context) async {
     try {
       final result = await FilePicker.platform.pickFiles(allowMultiple: true);

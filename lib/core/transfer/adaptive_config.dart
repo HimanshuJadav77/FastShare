@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/services.dart';
 import 'package:fastshare/core/transfer/protocol_constants.dart';
 
 class AdaptiveTransferConfig {
@@ -106,6 +107,49 @@ class AdaptiveTransferConfig {
       receiverLowWaterMark: lowWater,
     );
   }
+
+  /// Dynamically tune streaming concurrency and flush interval to the actual
+  /// measured router/hotspot throughput while keeping [lockedChunkSize] stable
+  /// for resume compatibility. Prevents overloading weak 2.4GHz routers/hotspots
+  /// and saturates high-speed 5GHz/Wi-Fi 6 links smoothly.
+  static AdaptiveTransferConfig forMeasuredThroughput(
+    double bytesPerSec, {
+    required int lockedChunkSize,
+    bool isAndroid = false,
+  }) {
+    final mbps = bytesPerSec / (1024 * 1024);
+    final int parallel;
+    final int flush;
+
+    if (mbps < 8.0) {
+      // Weak 2.4GHz / congested hotspot: single stream, flush every chunk
+      parallel = 1;
+      flush = lockedChunkSize;
+    } else if (mbps < 20.0) {
+      // Standard 2.4GHz / phone hotspot: gentle dual stream
+      parallel = 2;
+      flush = (lockedChunkSize * 2).clamp(4 * 1024 * 1024, 12 * 1024 * 1024);
+    } else if (mbps < 35.0) {
+      // Good 5GHz router: balanced multi-stream
+      parallel = isAndroid ? 2 : 3;
+      flush = (lockedChunkSize * 2).clamp(8 * 1024 * 1024, 16 * 1024 * 1024);
+    } else {
+      // Strong 5GHz / Wi-Fi 6 / Ethernet: saturate link smoothly
+      parallel = isAndroid ? 3 : 4;
+      flush = (lockedChunkSize * 3).clamp(16 * 1024 * 1024, 32 * 1024 * 1024);
+    }
+
+    final highWater = (lockedChunkSize * 8).clamp(32 * 1024 * 1024, 64 * 1024 * 1024);
+    final lowWater = (lockedChunkSize * 2).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
+
+    return AdaptiveTransferConfig(
+      chunkSize: lockedChunkSize,
+      parallelStreams: parallel,
+      flushInterval: flush,
+      receiverHighWaterMark: highWater,
+      receiverLowWaterMark: lowWater,
+    );
+  }
 }
 
 /// Device chunk size capabilities
@@ -140,9 +184,9 @@ class ChunkCapability {
 /// Smart Global Chunk Negotiator for cross-device compatibility
 class ChunkNegotiator {
   static const int minChunkSize = 1 * 1024 * 1024; // 1 MB
-  static const int defaultChunkSize = 4 * 1024 * 1024; // 4 MB
-  static const int maxChunkSizeMobile = 4 * 1024 * 1024; // 4 MB (safe for mobile memory)
-  static const int maxChunkSizeDesktop = 8 * 1024 * 1024; // 8 MB
+  static const int defaultChunkSize = 8 * 1024 * 1024; // 8 MB (40-50 MB/s target)
+  static const int maxChunkSizeMobile = 8 * 1024 * 1024; // 8 MB
+  static const int maxChunkSizeDesktop = 16 * 1024 * 1024; // 16 MB
 
   /// Determine local device chunk capabilities based on platform and speed mode
   static ChunkCapability getLocalCapability({int? linkSpeedMbps, String speedMode = 'high'}) {
@@ -220,10 +264,14 @@ class WifiLinkSpeed {
     return null;
   }
 
+  static const MethodChannel _channel = MethodChannel('com.fastshare/file_path');
+
   static Future<int?> _getAndroidLinkSpeed() async {
     try {
-      // Use network_info_plus or platform channel to get link speed
-      // For now, return null to use defaults
+      final speed = await _channel
+          .invokeMethod<int>('getWifiLinkSpeed')
+          .timeout(const Duration(milliseconds: 800), onTimeout: () => null);
+      if (speed != null && speed > 0) return speed;
       return null;
     } catch (_) {
       return null;

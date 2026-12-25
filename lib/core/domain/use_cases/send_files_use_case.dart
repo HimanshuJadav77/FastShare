@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -20,66 +21,72 @@ class SendFilesUseCase {
       return const Error(NetworkFailure('No Active Device Connection. Pair With A Device First.'));
     }
 
-    final validFiles = <File>[];
-    for (final raw in filePaths) {
-      var path = raw.trim();
-      if (path.startsWith('file://')) {
-        try {
-          path = Uri.parse(path).toFilePath();
-        } catch (_) {}
-      }
-      final type = FileSystemEntity.typeSync(path);
-      if (type == FileSystemEntityType.file) {
-        final f = File(path);
-        if (f.existsSync()) validFiles.add(f);
-      } else if (type == FileSystemEntityType.directory) {
-        try {
-          final dirEntities = Directory(path).listSync(recursive: true);
-          for (final entity in dirEntities) {
-            if (entity is File && entity.existsSync()) {
-              validFiles.add(entity);
-            }
+    final resolvedFiles = await Isolate.run(() {
+      final results = <({String path, String name, int size})>[];
+      for (final raw in filePaths) {
+        var path = raw.trim();
+        if (path.startsWith('file://')) {
+          try {
+            path = Uri.parse(path).toFilePath();
+          } catch (_) {}
+        }
+        final type = FileSystemEntity.typeSync(path);
+        if (type == FileSystemEntityType.file) {
+          final f = File(path);
+          if (f.existsSync()) {
+            results.add((path: f.path, name: p.basename(f.path), size: f.lengthSync()));
           }
-        } catch (_) {}
+        } else if (type == FileSystemEntityType.directory) {
+          try {
+            final dirEntities = Directory(path).listSync(recursive: true);
+            for (final entity in dirEntities) {
+              if (entity is File && entity.existsSync()) {
+                results.add((
+                  path: entity.path,
+                  name: p.basename(entity.path),
+                  size: entity.lengthSync(),
+                ));
+              }
+            }
+          } catch (_) {}
+        }
       }
-    }
+      return results;
+    });
 
-    if (validFiles.isEmpty) {
+    if (resolvedFiles.isEmpty) {
       return const Error(ValidationFailure('No valid files selected for transfer.'));
     }
 
     try {
-      final queueNotifier = _ref.read(transferQueueProvider.notifier);
       final newItems = <TransferItem>[];
-      final total = validFiles.length;
+      final total = resolvedFiles.length;
 
       for (var i = 0; i < total; i++) {
-        final f = validFiles[i];
+        final entry = resolvedFiles[i];
         final id = const Uuid().v4();
-        final name = p.basename(f.path);
-        final size = f.lengthSync();
 
         newItems.add(TransferItem(
           id: id,
-          fileName: name,
-          fileSize: size,
+          fileName: entry.name,
+          fileSize: entry.size,
           direction: TransferDirection.sending,
           status: TransferItemStatus.waiting,
-          localFile: f,
+          localFile: File(entry.path),
           batchIndex: i + 1,
           batchTotal: total,
         ));
       }
-
-      queueNotifier.addItems(newItems);
 
       final peerIp = connection.connectedDevice!.ip;
       final ft = FileTransferService();
       ft.setPeerIp(peerIp);
       ft.sessionToken = connection.sessionToken;
 
-      connection.sendSessionFiles(newItems);
-      ft.processQueue();
+      ft.enqueueBatch(
+        newItems,
+        onDispatchWindow: connection.sendSessionFiles,
+      );
 
       return Success(newItems.length);
     } catch (e) {

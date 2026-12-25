@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fastshare/core/utilities/fast_logger.dart';
@@ -232,11 +233,8 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
   }
 
   void addItems(List<TransferItem> items) {
-    final activeExisting = state
-        .where((i) => i.status == TransferItemStatus.waiting || i.status == TransferItemStatus.transferring || i.status == TransferItemStatus.stalled || i.status == TransferItemStatus.recovering)
-        .map((i) => '${i.fileName}_${i.fileSize}')
-        .toSet();
-    final newItems = items.where((i) => !activeExisting.contains('${i.fileName}_${i.fileSize}')).toList();
+    final existingIds = state.map((i) => i.id).toSet();
+    final newItems = items.where((i) => existingIds.add(i.id)).toList();
     if (newItems.isEmpty) return;
     state = [...state, ...newItems];
     _saveQueue();
@@ -379,9 +377,17 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
     if (_loaded) return;
     try {
       final loaded = await _repo.loadQueue();
-      state = loaded;
-      FastLogger.info('Loaded ${state.length} persistent queue items', category: 'QUEUE');
       _loaded = true;
+      // Preserve any items added synchronously while loadQueue() was awaiting disk I/O.
+      // Previously `state = loaded` wiped newly enqueued items sent from HomeScreen!
+      if (loaded.isNotEmpty) {
+        final currentIds = state.map((i) => i.id).toSet();
+        final restored = loaded.where((i) => !currentIds.contains(i.id)).toList();
+        if (restored.isNotEmpty) {
+          state = [...restored, ...state];
+        }
+      }
+      FastLogger.info('Loaded ${loaded.length} persistent queue items (active total: ${state.length})', category: 'QUEUE');
     } catch (e) {
       FastLogger.error('Failed to load queue: $e', category: 'QUEUE');
       _loaded = true;
@@ -393,11 +399,16 @@ class TransferQueueNotifier extends Notifier<List<TransferItem>> {
     _saveQueue();
   }
 
-  Future<void> _saveQueue() async {
-    try {
-      await _repo.saveQueue(state);
-    } catch (e) {
-      FastLogger.error('Failed to save queue: $e', category: 'QUEUE');
-    }
+  Timer? _saveTimer;
+
+  void _saveQueue() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 750), () async {
+      try {
+        await _repo.saveQueue(state);
+      } catch (e) {
+        FastLogger.error('Failed to save queue: $e', category: 'QUEUE');
+      }
+    });
   }
 }

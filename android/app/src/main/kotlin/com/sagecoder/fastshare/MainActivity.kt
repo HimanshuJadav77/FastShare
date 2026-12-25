@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.database.Cursor
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
@@ -55,6 +56,17 @@ class MainActivity : FlutterActivity() {
                             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                         }
                         startActivityForResult(intent, PICK_FILE_REQUEST_CODE)
+                    }
+                    "getWifiLinkSpeed" -> {
+                        try {
+                            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                            @Suppress("DEPRECATION")
+                            val linkSpeed = wifiManager?.connectionInfo?.linkSpeed ?: -1
+                            result.success(if (linkSpeed > 0) linkSpeed else null)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to read Wi-Fi link speed: ${e.message}")
+                            result.success(null)
+                        }
                     }
                     else -> result.notImplemented()
                 }

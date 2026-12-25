@@ -30,6 +30,10 @@ class FileTransferService {
 
   AdaptiveTransferConfig? _adaptiveConfig;
   int? _negotiatedChunkSize;
+  int? _cachedLinkSpeedMbps;
+  double _emaThroughputBps = 0;
+
+  int? get cachedLinkSpeedMbps => _cachedLinkSpeedMbps;
 
   int get parallelStreams {
     final config = _getAdaptiveConfig();
@@ -57,22 +61,62 @@ class FileTransferService {
     return config.receiverLowWaterMark;
   }
 
-  void setNegotiatedChunkSize(int size) {
+  void setNegotiatedChunkSize(int size, {int? linkSpeedMbps}) {
     _negotiatedChunkSize = size;
-    _adaptiveConfig = AdaptiveTransferConfig.forNegotiatedChunk(
+    if (linkSpeedMbps != null && linkSpeedMbps > 0) {
+      _cachedLinkSpeedMbps = linkSpeedMbps;
+    }
+    final baseConfig = AdaptiveTransferConfig.forNegotiatedChunk(
       size,
       isAndroid: Platform.isAndroid,
       speedMode: transferSpeedMode,
     );
+    // If router/hotspot link speed is known, cap initial parallel streams & flush
+    // so we never overload weak 2.4GHz routers or phone hotspots on the first file.
+    if (_cachedLinkSpeedMbps != null && _cachedLinkSpeedMbps! > 0) {
+      final linkConfig = AdaptiveTransferConfig.forLinkSpeed(
+        _cachedLinkSpeedMbps!,
+        isAndroid: Platform.isAndroid,
+      );
+      _adaptiveConfig = AdaptiveTransferConfig(
+        chunkSize: size,
+        parallelStreams: linkConfig.parallelStreams < baseConfig.parallelStreams
+            ? linkConfig.parallelStreams
+            : baseConfig.parallelStreams,
+        flushInterval: linkConfig.flushInterval < baseConfig.flushInterval
+            ? linkConfig.flushInterval
+            : baseConfig.flushInterval,
+        receiverHighWaterMark: baseConfig.receiverHighWaterMark,
+        receiverLowWaterMark: baseConfig.receiverLowWaterMark,
+      );
+    } else {
+      _adaptiveConfig = baseConfig;
+    }
     FastLogger.info(
-      'Locked global session chunk size: ${size ~/ (1024 * 1024)}MB (parallel: ${_adaptiveConfig!.parallelStreams})',
+      'Locked session chunk=${size ~/ (1024 * 1024)}MB, streams=${_adaptiveConfig!.parallelStreams}, flush=${_adaptiveConfig!.flushInterval ~/ (1024 * 1024)}MB (link=${_cachedLinkSpeedMbps ?? "auto"}Mbps)',
       category: 'TRANSFER',
+    );
+  }
+
+  /// Updates the rolling EMA throughput and adapts streaming concurrency / flush
+  /// interval for subsequent files to match the real router/hotspot capacity.
+  void recordMeasuredThroughput(double speedBps) {
+    if (speedBps <= 0) return;
+    _emaThroughputBps = _emaThroughputBps <= 0
+        ? speedBps
+        : (_emaThroughputBps * 0.7) + (speedBps * 0.3);
+    final lockedChunk = _negotiatedChunkSize ?? chunkSize;
+    _adaptiveConfig = AdaptiveTransferConfig.forMeasuredThroughput(
+      _emaThroughputBps,
+      lockedChunkSize: lockedChunk,
+      isAndroid: Platform.isAndroid,
     );
   }
 
   void resetNegotiatedChunkSize() {
     _negotiatedChunkSize = null;
     _adaptiveConfig = null;
+    _emaThroughputBps = 0;
   }
 
   AdaptiveTransferConfig _getAdaptiveConfig() {
@@ -86,12 +130,15 @@ class FileTransferService {
   Future<void> initializeAdaptiveConfig() async {
     final linkSpeed = await WifiLinkSpeed.getLinkSpeedMbps();
     if (linkSpeed != null && linkSpeed > 0) {
-      _adaptiveConfig = AdaptiveTransferConfig.forLinkSpeed(
-        linkSpeed,
-        isAndroid: Platform.isAndroid,
-      );
+      _cachedLinkSpeedMbps = linkSpeed;
+      if (_negotiatedChunkSize == null) {
+        _adaptiveConfig = AdaptiveTransferConfig.forLinkSpeed(
+          linkSpeed,
+          isAndroid: Platform.isAndroid,
+        );
+      }
       FastLogger.info(
-        'Adaptive config initialized: linkSpeed=${linkSpeed}Mbps, chunkSize=${_adaptiveConfig!.chunkSize ~/ (1024 * 1024)}MB, streams=${_adaptiveConfig!.parallelStreams}',
+        'Router/hotspot link speed detected: ${linkSpeed}Mbps (chunk=${_getAdaptiveConfig().chunkSize ~/ (1024 * 1024)}MB, streams=${_getAdaptiveConfig().parallelStreams})',
         category: 'ADAPTIVE',
       );
     }
@@ -119,15 +166,40 @@ class FileTransferService {
   int _lastProgressMs = 0;
 
   bool get isTransferAdvancing {
-    final hasActive = hasActiveSenders || isReceiving;
+    final hasActive = hasActiveSenders || isReceiving || _pendingWindowBuffer.isNotEmpty;
     if (!hasActive) return false;
     final now = DateTime.now().millisecondsSinceEpoch;
-    return dataPlane.hasRecentActivity() || (now - _lastProgressMs) < 30000;
+    return dataPlane.hasRecentActivity() || (now - _lastProgressMs) < 45000;
+  }
+
+  /// True whenever any file is actively transferring, waiting in the queue,
+  /// or buffered in the sliding window. Used to keep the control connection alive
+  /// until the transfer completes or the user explicitly disconnects.
+  bool get hasActiveWork {
+    if (_activeSenders.isNotEmpty || _pendingWindowBuffer.isNotEmpty) {
+      return true;
+    }
+    try {
+      final queue = ServiceRegistry.read(transferQueueProvider);
+      return queue.any(
+        (i) =>
+            i.status == TransferItemStatus.waiting ||
+            i.status == TransferItemStatus.transferring ||
+            i.status == TransferItemStatus.stalled ||
+            i.status == TransferItemStatus.recovering ||
+            i.status == TransferItemStatus.paused,
+      );
+    } catch (_) {
+      return isReceiving;
+    }
   }
 
   Isolate? _receiverIsolate;
+  int _receiverGeneration = 0;
   SendPort? _receiverCmdPort;
   StreamSubscription? _receiverReplySub;
+  int _lastSpaceCheckMs = 0;
+  bool _lastSpaceCheckOk = true;
 
   // ─── RECEIVER ─────────────────────────────────────────────────────────────
 
@@ -181,6 +253,7 @@ class FileTransferService {
       sessionToken: sessionToken,
     );
 
+    _receiverGeneration++;
     _receiverIsolate = await Isolate.spawn(isolateReceiverEntry, args);
 
     _receiverReplySub = replyPort.listen((msg) {
@@ -192,52 +265,63 @@ class FileTransferService {
       } else if (msg is ReceiverOfferMsg) {
         dataPlane.recordActivity(msg.id);
         _lastProgressMs = DateTime.now().millisecondsSinceEpoch;
-        _hasEnoughSpace(msg.size).then((hasSpace) {
-          if (!hasSpace) {
-            _showError(
-              'Storage Full',
-              'Not enough storage space to receive "${msg.name}".',
-            );
-            _queue.failItem(msg.id);
-            return;
-          }
 
-          telemetry[msg.id] = TelemetryNotifier(
-            fileSize: msg.size,
-            initialBytes: 0,
+        // Register telemetry & queue item SYNCHRONOUSLY so a fast 1-chunk file's
+        // isDone event can never arrive before telemetry[msg.id] exists.
+        telemetry[msg.id] = TelemetryNotifier(
+          fileSize: msg.size,
+          initialBytes: 0,
+        );
+        BackgroundService().startBackgroundTransfer(
+          msg.name,
+          fileIndex: msg.batchIndex,
+          totalFiles: msg.batchTotal,
+        );
+
+        final localFile = File('$saveDirStr/${msg.name}');
+        final existingIdx = ServiceRegistry.read(
+          transferQueueProvider,
+        ).indexWhere((i) => i.id == msg.id);
+
+        if (existingIdx >= 0) {
+          _queue.updateItemStatus(
+            msg.id,
+            TransferItemStatus.transferring,
+            localFile: localFile,
           );
-          BackgroundService().startBackgroundTransfer(
-            msg.name,
-            fileIndex: msg.batchIndex,
-            totalFiles: msg.batchTotal,
-          );
-
-          final localFile = File('$saveDirStr/${msg.name}');
-          final existingIdx = ServiceRegistry.read(
-            transferQueueProvider,
-          ).indexWhere((i) => i.id == msg.id);
-
-          if (existingIdx >= 0) {
-            _queue.updateItemStatus(
-              msg.id,
-              TransferItemStatus.transferring,
+        } else {
+          _queue.addItem(
+            TransferItem(
+              id: msg.id,
+              fileName: msg.name,
+              fileSize: msg.size,
+              direction: TransferDirection.receiving,
+              status: TransferItemStatus.transferring,
               localFile: localFile,
-            );
-          } else {
-            _queue.addItem(
-              TransferItem(
-                id: msg.id,
-                fileName: msg.name,
-                fileSize: msg.size,
-                direction: TransferDirection.receiving,
-                status: TransferItemStatus.transferring,
-                localFile: localFile,
-                batchIndex: msg.batchIndex,
-                batchTotal: msg.batchTotal,
-              ),
-            );
-          }
-        });
+              batchIndex: msg.batchIndex,
+              batchTotal: msg.batchTotal,
+            ),
+          );
+        }
+
+        // Throttle platform storage-space checks for large batches so 5,000 small
+        // files don't hammer the Android platform channel 5,000 times.
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (msg.size >= 50 * 1024 * 1024 || nowMs - _lastSpaceCheckMs > 5000) {
+          _lastSpaceCheckMs = nowMs;
+          _hasEnoughSpace(msg.size).then((hasSpace) {
+            _lastSpaceCheckOk = hasSpace;
+            if (!hasSpace) {
+              _showError(
+                'Storage Full',
+                'Not enough storage space to receive "${msg.name}".',
+              );
+              cancelReceiver(msg.id);
+            }
+          });
+        } else if (!_lastSpaceCheckOk) {
+          cancelReceiver(msg.id);
+        }
       } else if (msg is ReceiverTelemetryMsg) {
         dataPlane.recordActivity(msg.id);
         _lastProgressMs = DateTime.now().millisecondsSinceEpoch;
@@ -272,6 +356,8 @@ class FileTransferService {
             final item = ServiceRegistry.read(
               transferQueueProvider,
             ).firstWhere((i) => i.id == msg.id, orElse: () => _dummyItem);
+            telemetry.remove(msg.id);
+            dataPlane.remove(msg.id);
             unawaited(
               _history.addRecord(
                 TransferRecord(
@@ -285,7 +371,8 @@ class FileTransferService {
             );
 
             final queueList = ServiceRegistry.read(transferQueueProvider);
-            if (queueList.isNotEmpty &&
+            if (_pendingWindowBuffer.isEmpty &&
+                queueList.isNotEmpty &&
                 queueList.every(
                   (i) =>
                       i.status == TransferItemStatus.completed ||
@@ -295,6 +382,8 @@ class FileTransferService {
             }
           } else if (msg.isError) {
             t.markError();
+            telemetry.remove(msg.id);
+            dataPlane.remove(msg.id);
             _queue.failItem(msg.id);
           }
         }
@@ -360,16 +449,40 @@ class FileTransferService {
   // ─── SENDER ─────────────────────────────────────────────────────────────
 
   String? _currentPeerIp;
+  final List<TransferItem> _pendingWindowBuffer = [];
+  void Function(List<TransferItem>)? _onWindowDispatch;
+  static const int _windowSize = 50;
 
   void setPeerIp(String ip) {
     _currentPeerIp = ip;
+  }
+
+  /// Enqueues a large batch using a 50-item sliding window so Riverpod UI state
+  /// never holds thousands of waiting TransferItems in memory at once.
+  void enqueueBatch(
+    List<TransferItem> items, {
+    required void Function(List<TransferItem>) onDispatchWindow,
+  }) {
+    _onWindowDispatch = onDispatchWindow;
+    if (items.length <= _windowSize) {
+      _queue.addItems(items);
+      onDispatchWindow(items);
+      processQueue();
+      return;
+    }
+
+    final initialWindow = items.sublist(0, _windowSize);
+    _pendingWindowBuffer.addAll(items.sublist(_windowSize));
+    _queue.addItems(initialWindow);
+    onDispatchWindow(initialWindow);
+    processQueue();
   }
 
   void processQueue() {
     if (_currentPeerIp == null) return;
     if (_activeSenders.isNotEmpty) return; // Strict Sequential Constraint!
 
-    final nextItem = ServiceRegistry.read(transferQueueProvider)
+    var nextItem = ServiceRegistry.read(transferQueueProvider)
         .cast<TransferItem?>()
         .firstWhere(
           (i) =>
@@ -377,6 +490,17 @@ class FileTransferService {
               i.direction == TransferDirection.sending,
           orElse: () => null,
         );
+
+    if (nextItem == null && _pendingWindowBuffer.isNotEmpty) {
+      final count = _pendingWindowBuffer.length < _windowSize
+          ? _pendingWindowBuffer.length
+          : _windowSize;
+      final nextWindow = _pendingWindowBuffer.sublist(0, count);
+      _pendingWindowBuffer.removeRange(0, count);
+      _queue.addItems(nextWindow);
+      _onWindowDispatch?.call(nextWindow);
+      nextItem = nextWindow.first;
+    }
 
     if (nextItem == null) {
       final queueList = ServiceRegistry.read(transferQueueProvider);
@@ -402,12 +526,12 @@ class FileTransferService {
   }
 
   Future<void> _sendSingleFile(String peerIp, TransferItem item) async {
-    if (!item.localFile!.existsSync()) {
+    if (item.localFile == null || !await item.localFile!.exists()) {
       _queue.failItem(item.id);
       processQueue();
       return;
     }
-    final fileSize = item.localFile!.lengthSync();
+    final fileSize = await item.localFile!.length();
     _queue.updateItemStatus(item.id, TransferItemStatus.transferring);
 
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -453,6 +577,7 @@ class FileTransferService {
           _queue.completeItem(item.id);
           _activeSenders.remove(item.id);
           _retryCounts.remove(item.id);
+          telemetry.remove(msg.fileId);
           dataPlane.remove(item.id);
           replyPort.close();
           unawaited(
@@ -471,6 +596,9 @@ class FileTransferService {
           replyPort.close();
           _retrySender(peerIp, item);
         } else {
+          if (msg.speedBps > 0) {
+            recordMeasuredThroughput(msg.speedBps);
+          }
           notifier.updateFromIsolate(msg.bytesDone, msg.speedBps);
           if (fileSize > 0) {
             BackgroundService().updateProgress(
@@ -628,19 +756,27 @@ class FileTransferService {
 
   void stopReceiver() {
     _receiving = false;
+    final gen = _receiverGeneration;
+    final oldIsolate = _receiverIsolate;
+    _receiverIsolate = null;
     _receiverCmdPort?.send(ReceiverCmd.stop);
     _receiverCmdPort = null;
     _receiverReplySub?.cancel();
     _receiverReplySub = null;
 
-    Future.delayed(const Duration(milliseconds: 200), () {
-      _receiverIsolate?.kill(priority: Isolate.immediate);
-      _receiverIsolate = null;
-    });
+    if (oldIsolate != null) {
+      Future.delayed(const Duration(milliseconds: 200), () {
+        if (gen == _receiverGeneration || _receiverIsolate != oldIsolate) {
+          oldIsolate.kill(priority: Isolate.immediate);
+        }
+      });
+    }
   }
 
   void stopAllSenders() {
     dataPlane.clear();
+    _pendingWindowBuffer.clear();
+    _onWindowDispatch = null;
     for (final entry in _activeSenders.values) {
       try {
         entry.$2?.send(SenderCmd.cancel);
@@ -648,6 +784,7 @@ class FileTransferService {
       } catch (_) {}
     }
     _activeSenders.clear();
+    _retryCounts.clear();
   }
 
   bool get isReceiving => _receiving;

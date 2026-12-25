@@ -20,7 +20,8 @@ import 'package:fastshare/ui/adaptive/adaptive_scaffold.dart';
 /// - Allows the user to manually scan for additional / second devices
 /// - Zero layout shifts on pulse animation via rigid 220x220 bounding box
 class DiscoveryScreen extends ConsumerStatefulWidget {
-  const DiscoveryScreen({super.key});
+  final bool embedded;
+  const DiscoveryScreen({super.key, this.embedded = false});
 
   @override
   ConsumerState<DiscoveryScreen> createState() => _DiscoveryScreenState();
@@ -140,9 +141,9 @@ class _DiscoveryScreenState extends ConsumerState<DiscoveryScreen>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    // When switching tabs away from Radar, automatically pause discovery
+    // When switching tabs away from Share/Radar, automatically pause discovery
     ref.listen<int>(navigationIndexProvider, (prev, next) {
-      if (next != 1 && _isScanning) {
+      if (next != 0 && _isScanning) {
         _pauseScan();
       }
     });
@@ -153,12 +154,7 @@ class _DiscoveryScreenState extends ConsumerState<DiscoveryScreen>
     final isConnected = _connection.isConnected;
     final connectedDevice = _connection.connectedDevice;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          SafeArea(
-            child: StreamBuilder<List<DeviceModel>>(
+    final bodyContent = StreamBuilder<List<DeviceModel>>(
               stream: _connection.orchestrator.discoveredDevices,
               initialData: _connection.orchestrator.currentDevices,
               builder: (context, snapshot) {
@@ -182,12 +178,19 @@ class _DiscoveryScreenState extends ConsumerState<DiscoveryScreen>
 
                 return LayoutBuilder(
                   builder: (context, constraints) {
-                    final double topSpace = hasDevices
-                        ? 76.0
-                        : ((constraints.maxHeight - 290) / 2).clamp(
-                            76.0,
-                            360.0,
-                          );
+                    final double topSpace = widget.embedded
+                        ? (otherDevices.isNotEmpty
+                            ? 16.0
+                            : ((constraints.maxHeight - 260) / 2).clamp(
+                                16.0,
+                                280.0,
+                              ))
+                        : (hasDevices
+                            ? 76.0
+                            : ((constraints.maxHeight - 290) / 2).clamp(
+                                76.0,
+                                360.0,
+                              ));
 
                     return Center(
                       child: ConstrainedBox(
@@ -240,8 +243,8 @@ class _DiscoveryScreenState extends ConsumerState<DiscoveryScreen>
                             ),
 
                             // ── 3. Available Listed Devices UNDER the Radar ──
-                            // Active Connected Device (under the radar)
-                            if (isConnected && connectedDevice != null) ...[
+                            // Active Connected Device (under the radar, standalone mode only)
+                            if (!widget.embedded && isConnected && connectedDevice != null) ...[
                               SliverToBoxAdapter(
                                 child: Padding(
                                   padding: const EdgeInsets.symmetric(
@@ -287,8 +290,8 @@ class _DiscoveryScreenState extends ConsumerState<DiscoveryScreen>
                               ),
                             ],
 
-                            const SliverToBoxAdapter(
-                              child: SizedBox(height: 100),
+                            SliverToBoxAdapter(
+                              child: SizedBox(height: widget.embedded ? 24 : 100),
                             ),
                           ],
                         ),
@@ -297,8 +300,17 @@ class _DiscoveryScreenState extends ConsumerState<DiscoveryScreen>
                   },
                 );
               },
-            ),
-          ),
+            );
+
+    if (widget.embedded) {
+      return bodyContent;
+    }
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          SafeArea(child: bodyContent),
 
           // ── App Bar with Unified QR Trigger ──
           FsAppBar(

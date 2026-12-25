@@ -57,8 +57,9 @@ class HeartbeatManager {
 
   bool get _isHealthy {
     final dataHealthy = dataPlane?.hasRecentActivity() ?? false;
-    final advancing = isTransferAdvancing?.call() ?? (isTransferActive?.call() == true);
-    return dataHealthy || advancing;
+    final advancing = isTransferAdvancing?.call() ?? false;
+    final active = isTransferActive?.call() ?? false;
+    return dataHealthy || advancing || active;
   }
 
   /// Starts pulsing PING messages across the given control [socket].

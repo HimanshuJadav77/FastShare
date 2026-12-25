@@ -1,5 +1,19 @@
+import 'dart:async';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fastshare/core/repositories/transfer_queue_repository.dart';
+import 'package:fastshare/core/providers/transfer_queue_provider.dart';
 import 'package:fastshare/core/transfer/transfer_queue.dart';
+
+class _DelayedQueueRepo implements ITransferQueueRepository {
+  final Completer<List<TransferItem>> loadCompleter = Completer();
+  @override
+  Future<List<TransferItem>> loadQueue() => loadCompleter.future;
+  @override
+  Future<void> saveQueue(List<TransferItem> items) async {}
+  @override
+  Future<void> clearQueue() async {}
+}
 
 void main() {
   group('TransferItem Model & Immutability', () {
@@ -128,6 +142,43 @@ void main() {
       final jsonRecovering = recoveringItem.toJson();
       final restoredRecovering = TransferItem.fromJson(jsonRecovering);
       expect(restoredRecovering.status, equals(TransferItemStatus.recovering));
+    });
+  });
+
+  group('TransferQueueNotifier initialization race', () {
+    test('preserves items added synchronously before async loadQueue finishes', () async {
+      final repo = _DelayedQueueRepo();
+      final container = ProviderContainer(
+        overrides: [transferQueueRepositoryProvider.overrideWithValue(repo)],
+      );
+      addTearDown(container.dispose);
+
+      // First read triggers async _loadQueue(), then immediately adds a new sending item
+      final notifier = container.read(transferQueueProvider.notifier);
+      const sentItem = TransferItem(
+        id: 'send-1',
+        fileName: 'photo.jpg',
+        fileSize: 2048,
+        direction: TransferDirection.sending,
+        status: TransferItemStatus.waiting,
+      );
+      notifier.addItems([sentItem]);
+      expect(container.read(transferQueueProvider).map((e) => e.id), ['send-1']);
+
+      // Simulate disk load completing later with an older completed item (or empty list)
+      const oldItem = TransferItem(
+        id: 'old-1',
+        fileName: 'old.pdf',
+        fileSize: 1024,
+        direction: TransferDirection.receiving,
+        status: TransferItemStatus.completed,
+      );
+      repo.loadCompleter.complete([oldItem]);
+      await Future<void>.delayed(Duration.zero);
+
+      final ids = container.read(transferQueueProvider).map((e) => e.id).toList();
+      expect(ids, contains('send-1'));
+      expect(ids, contains('old-1'));
     });
   });
 }

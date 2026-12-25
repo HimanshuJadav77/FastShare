@@ -64,7 +64,7 @@ class BackgroundService {
           conn.disconnect();
           ServiceRegistry.read(navigationIndexProvider.notifier).setIndex(0);
         } else {
-          ServiceRegistry.read(navigationIndexProvider.notifier).setIndex(2);
+          ServiceRegistry.read(navigationIndexProvider.notifier).setIndex(1);
           if (ctx != null) {
             try {
               Navigator.popUntil(ctx, (route) => route.isFirst);

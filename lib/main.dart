@@ -7,7 +7,6 @@ import 'package:fastshare/ui/screens/splash_screen.dart';
 import 'package:fastshare/ui/screens/home_screen.dart';
 import 'package:fastshare/ui/screens/discovery_screen.dart';
 import 'package:fastshare/ui/screens/transfer_dashboard.dart';
-import 'package:fastshare/ui/screens/history_screen.dart';
 import 'package:fastshare/ui/screens/settings_screen.dart';
 import 'package:fastshare/ui/widgets/shared/error_boundary.dart';
 import 'package:fastshare/ui/theme/app_theme.dart';
@@ -58,9 +57,6 @@ class FastShareApp extends ConsumerWidget {
             break;
           case '/dashboard':
             page = const TransferDashboard();
-            break;
-          case '/history':
-            page = const HistoryScreen();
             break;
           case '/settings':
             page = const SettingsScreen();

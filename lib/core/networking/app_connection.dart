@@ -148,11 +148,14 @@ class AppConnection extends ChangeNotifier {
   String _connectionStep = '';
   String? _lastConnectionError;
 
+  final StringBuffer _controlLineBuffer = StringBuffer();
   final SessionManager _sessionManager = SessionManager();
   late final HeartbeatManager _heartbeatManager = HeartbeatManager(
+    maxFailures: 12,
     onTimeout: _onRemoteDisconnect,
     dataPlane: fileTransfer.dataPlane,
     isTransferAdvancing: () => fileTransfer.isTransferAdvancing,
+    isTransferActive: () => fileTransfer.hasActiveWork,
   );
 
   static GlobalKey<NavigatorState>? get navigatorKey =>
@@ -288,10 +291,25 @@ class AppConnection extends ChangeNotifier {
 
   void _handleControlData(dynamic data) {
     try {
-      final msg = utf8.decode(data).trim();
-      for (final line in msg.split('\n')) {
-        final trimmed = line.trim();
-        if (trimmed.isEmpty) continue;
+      _controlLineBuffer.write(
+        utf8.decode(data as List<int>, allowMalformed: true),
+      );
+      var accumulated = _controlLineBuffer.toString();
+      var nlIndex = accumulated.indexOf('\n');
+      if (nlIndex == -1) return;
+
+      final completeLines = <String>[];
+      while (nlIndex != -1) {
+        final line = accumulated.substring(0, nlIndex).trim();
+        if (line.isNotEmpty) completeLines.add(line);
+        accumulated = accumulated.substring(nlIndex + 1);
+        nlIndex = accumulated.indexOf('\n');
+      }
+      _controlLineBuffer
+        ..clear()
+        ..write(accumulated);
+
+      for (final trimmed in completeLines) {
 
         // Validate and sanitize input
         final validated = InputValidator.validateControlMessage(trimmed);
@@ -414,20 +432,27 @@ class AppConnection extends ChangeNotifier {
   void sendSessionFiles(List<TransferItem> items) {
     if (_controlSocket == null) return;
     try {
-      final filesJson = items
-          .map(
-            (i) => {
-              'id': i.id,
-              'name': i.fileName,
-              'size': i.fileSize,
-              'batch_index': i.batchIndex,
-              'batch_total': i.batchTotal,
-            },
-          )
-          .toList();
-      _controlSocket!.write(
-        '${jsonEncode({'type': 'SESSION_FILES', 'files': filesJson, 'token': sessionToken})}\n',
-      );
+      const batchSize = 50;
+      for (var start = 0; start < items.length; start += batchSize) {
+        final end = (start + batchSize < items.length)
+            ? start + batchSize
+            : items.length;
+        final batch = items.sublist(start, end);
+        final filesJson = batch
+            .map(
+              (i) => {
+                'id': i.id,
+                'name': i.fileName,
+                'size': i.fileSize,
+                'batch_index': i.batchIndex,
+                'batch_total': i.batchTotal,
+              },
+            )
+            .toList();
+        _controlSocket!.write(
+          '${jsonEncode({'type': 'SESSION_FILES', 'files': filesJson, 'token': sessionToken})}\n',
+        );
+      }
     } catch (e) {
       FastLogger.error(
         'Failed to send session files: $e',
@@ -475,6 +500,7 @@ class AppConnection extends ChangeNotifier {
 
     final wasDevice = _connectedDevice?.deviceName ?? 'Unknown';
     _heartbeatManager.stop();
+    _controlLineBuffer.clear();
     _controlSocketSub?.cancel();
     _controlSocketSub = null;
 
@@ -625,6 +651,7 @@ class AppConnection extends ChangeNotifier {
     final token = _sessionManager.generateToken();
 
     final localCap = ChunkNegotiator.getLocalCapability(
+      linkSpeedMbps: fileTransfer.cachedLinkSpeedMbps,
       speedMode: fileTransfer.transferSpeedMode,
     );
     final peerCap = ChunkCapability.fromJson(req.metadata ?? {});
@@ -634,7 +661,10 @@ class AppConnection extends ChangeNotifier {
       peerMax: peerCap.maxChunk,
       peerPreferred: peerCap.preferredChunk,
     );
-    fileTransfer.setNegotiatedChunkSize(negotiatedChunk);
+    fileTransfer.setNegotiatedChunkSize(
+      negotiatedChunk,
+      linkSpeedMbps: fileTransfer.cachedLinkSpeedMbps,
+    );
 
     try {
       req.socket.write(
@@ -841,7 +871,10 @@ class AppConnection extends ChangeNotifier {
           'Exchanging session credentials with ${device.deviceName}…',
         );
 
+        final linkSpeed = await WifiLinkSpeed.getLinkSpeedMbps()
+            .timeout(const Duration(milliseconds: 1200), onTimeout: () => null);
         final localCap = ChunkNegotiator.getLocalCapability(
+          linkSpeedMbps: linkSpeed,
           speedMode: fileTransfer.transferSpeedMode,
         );
         final handshake = jsonEncode({
@@ -853,9 +886,14 @@ class AppConnection extends ChangeNotifier {
           'min_chunk_size': localCap.minChunk,
           'max_chunk_size': localCap.maxChunk,
           'preferred_chunk_size': localCap.preferredChunk,
-          'parallel_streams': Platform.isAndroid
-              ? ProtocolConstants.parallelStreamsAndroid
-              : ProtocolConstants.parallelStreamsDesktop,
+          'parallel_streams': (linkSpeed != null && linkSpeed > 0)
+              ? AdaptiveTransferConfig.forLinkSpeed(
+                  linkSpeed,
+                  isAndroid: Platform.isAndroid,
+                ).parallelStreams
+              : (Platform.isAndroid
+                    ? ProtocolConstants.parallelStreamsAndroid
+                    : ProtocolConstants.parallelStreamsDesktop),
           'capabilities': [
             ProtocolConstants.capabilityResume,
             ProtocolConstants.capabilityCrc32,
@@ -884,7 +922,10 @@ class AppConnection extends ChangeNotifier {
                   final negotiatedChunk =
                       (json['chunk_size'] as num?)?.toInt() ??
                       ProtocolConstants.chunkSize;
-                  fileTransfer.setNegotiatedChunkSize(negotiatedChunk);
+                  fileTransfer.setNegotiatedChunkSize(
+                    negotiatedChunk,
+                    linkSpeedMbps: linkSpeed,
+                  );
                   if (!completer.isCompleted) completer.complete(true);
                 } else if (json['type'] == 'REJECTED') {
                   _lastConnectionError =
@@ -985,6 +1026,7 @@ class AppConnection extends ChangeNotifier {
     }
 
     _heartbeatManager.stop();
+    _controlLineBuffer.clear();
     _controlSocketSub?.cancel();
     _controlSocketSub = null;
     _connectedDevice = null;

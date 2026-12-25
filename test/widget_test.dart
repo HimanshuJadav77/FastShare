@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fastshare/main.dart';
 import 'package:fastshare/ui/adaptive/adaptive_scaffold.dart';
-import 'package:fastshare/ui/screens/home_screen.dart';
 import 'package:fastshare/ui/widgets/qr_pair_sheet.dart';
 
 void main() {
@@ -28,12 +27,8 @@ void main() {
 
     // Verify unslopped Home Screen elements
     expect(find.text('FastShare'), findsWidgets);
-    expect(find.text('Scan'), findsWidgets);
-    expect(find.text('QR Code'), findsWidgets);
-    final storageFinder = find.descendant(of: find.byType(HomeScreen), matching: find.text('Storage'));
-    final homeScrollable = find.descendant(of: find.byType(HomeScreen), matching: find.byType(Scrollable));
-    await tester.scrollUntilVisible(storageFinder, 200, scrollable: homeScrollable);
-    expect(storageFinder, findsOneWidget);
+    expect(find.byIcon(Icons.qr_code_2_rounded), findsWidgets);
+    expect(find.text('Tap To Scan'), findsWidgets);
   });
 
   testWidgets('AdaptiveScaffold renders mobile navigation on mobile', (WidgetTester tester) async {
@@ -51,9 +46,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byIcon(Icons.home_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.radar_outlined), findsOneWidget);
     expect(find.byIcon(Icons.swap_vertical_circle_outlined), findsOneWidget);
-    expect(find.byIcon(Icons.history_outlined), findsOneWidget);
     expect(find.byIcon(Icons.tune_outlined), findsOneWidget);
     expect(find.byType(NavigationRail), findsNothing);
   });
@@ -76,7 +69,7 @@ void main() {
     expect(find.byType(NavigationBar), findsNothing);
   });
 
-  testWidgets('Radar screen starts in idle state and does not auto-scan', (WidgetTester tester) async {
+  testWidgets('Share screen starts in idle state and does not auto-scan', (WidgetTester tester) async {
     await tester.pumpWidget(
       const ProviderScope(
         child: MaterialApp(
@@ -86,19 +79,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Tap on the Radar destination (index 1) via icon
-    await tester.tap(find.byIcon(Icons.radar_outlined));
-    await tester.pumpAndSettle();
-
-    // Verify Radar opens in idle state with helper text
+    // Verify Share screen opens cleanly in idle state with inline Radar
+    expect(find.byIcon(Icons.home_rounded), findsOneWidget);
     expect(find.text('Tap To Scan'), findsOneWidget);
-
-    // Tap the central radar beacon icon to trigger manual scan
-    await tester.tap(find.bySemanticsLabel('Start Radar Device Scan'));
-    await tester.pump();
-
-    // Verify scanning status appears
-    expect(find.text('Scanning…'), findsOneWidget);
   });
 
   testWidgets('QrPairSheet renders secure pairing view with token and Radar action', (WidgetTester tester) async {

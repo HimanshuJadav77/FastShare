@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fastshare/core/repositories/transfer_history_repository.dart';
@@ -91,12 +92,25 @@ class TransferHistoryNotifier extends Notifier<List<TransferRecord>> {
     }
   }
 
+  Timer? _saveTimer;
+
+  void _scheduleSave() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 750), () async {
+      try {
+        await _repo.saveHistory(state);
+      } catch (e) {
+        debugPrint('[HISTORY] Save error: $e');
+      }
+    });
+  }
+
   Future<void> addRecord(TransferRecord record) async {
     await load();
     final newState = [record, ...state];
     debugPrint('[HISTORY] Added: ${record.direction} ${record.fileName}');
     state = newState;
-    await _repo.saveHistory(state);
+    _scheduleSave();
   }
 
   Future<void> deleteRecord(TransferRecord recordToRemove) async {
@@ -113,6 +127,7 @@ class TransferHistoryNotifier extends Notifier<List<TransferRecord>> {
 
   Future<void> clear() async {
     await load();
+    _saveTimer?.cancel();
     state = [];
     await _repo.clearHistory();
   }

@@ -66,8 +66,15 @@ class SenderTelemetry {
 }
 
 List<int> _buildChunkHeader(String fileId, int index, int size, int crc32, String token) {
-  final json = '{"type":"CHUNK","id":"$fileId","index":$index,"size":$size,"crc32":$crc32,"token":"$token"}\n';
-  return json.codeUnits;
+  final json = jsonEncode({
+    'type': 'CHUNK',
+    'id': fileId,
+    'index': index,
+    'size': size,
+    'crc32': crc32,
+    'token': token,
+  });
+  return utf8.encode('$json\n');
 }
 
 class _SocketFlowControl {
@@ -134,16 +141,18 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   });
 
   void sendError([String? reason]) {
+    if (isCancelled) return;
+    isCancelled = true;
     FastLogger.error('Sender error for "${args.fileName}": ${reason ?? "unknown"}', category: 'SENDER');
     for (final s in List<Socket>.from(sockets)) {
       try { s.destroy(); } catch (_) {}
     }
     try { raf?.closeSync(); } catch (_) {}
+    raf = null;
     args.replyPort.send(SenderTelemetry(
       fileId: args.fileId, bytesDone: bytesDone, speedBps: 0, isError: true,
     ));
     cmdPort.close();
-    Isolate.current.kill(priority: Isolate.immediate);
   }
 
   // ── 1. Handshake on primary socket ──
@@ -166,7 +175,7 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
 
   final controlSub = controlSocket.listen(
     (data) {
-      ctrlLineBuf.write(String.fromCharCodes(data));
+      ctrlLineBuf.write(utf8.decode(data, allowMalformed: true));
       var s = ctrlLineBuf.toString();
       var nl = s.indexOf('\n');
       while (nl != -1) {
@@ -237,12 +246,17 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
     return;
   }
 
-  // ── 3. Open parallel data sockets ──
+  // ── 3. Open parallel data sockets ONLY for multi-chunk files ──
+  // For single-chunk files (e.g. thousands of photos), reusing the primary socket
+  // avoids thousands of wasted TCP connections and ephemeral port/TIME_WAIT exhaustion.
   final socketControllers = <_SocketFlowControl>[];
   sockets.add(controlSocket);
   socketControllers.add(_SocketFlowControl(controlSocket));
 
-  for (int i = 1; i < args.parallelStreams; i++) {
+  final streamsToOpen = totalChunks > 1
+      ? (args.parallelStreams < totalChunks ? args.parallelStreams : totalChunks)
+      : 1;
+  for (int i = 1; i < streamsToOpen; i++) {
     try {
       final s = await Socket.connect(
         args.peerIp, args.dataPort,
@@ -256,27 +270,31 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
   }
 
   // ── 4. Open file ──
-  final RandomAccessFile fileRaf;
-  try {
-    fileRaf = await File(args.filePath).open(mode: FileMode.read);
-    raf = fileRaf;
-    if (startIndex > 0) await fileRaf.setPosition(startIndex * args.chunkSize);
-  } catch (e) {
-    sendError('Opening source file failed for "${args.filePath}": $e');
-    for (final s in sockets) { try { s.destroy(); } catch (_) {} }
-    return;
+  RandomAccessFile? fileRaf;
+  if (args.fileSize > 0) {
+    try {
+      fileRaf = await File(args.filePath).open(mode: FileMode.read);
+      raf = fileRaf;
+      if (startIndex > 0) await fileRaf.setPosition(startIndex * args.chunkSize);
+    } catch (e) {
+      sendError('Opening source file failed for "${args.filePath}": $e');
+      return;
+    }
   }
 
   int chunkIndex = startIndex;
   bytesDone = startIndex * args.chunkSize;
   int socketIdx = 0;
 
-  final flushEveryBytes = args.flushInterval;
+  // Dynamic flush window: adapts to live router/hotspot throughput so weak links
+  // flush smoothly every chunk (no bufferbloat/overload) while fast links batch
+  // writes up to args.flushInterval for maximum throughput.
+  int flushEveryBytes = args.flushInterval;
   int bytesSinceFlush = 0;
   final window = <(int, int)>[];
   int lastTelemetryMs = 0;
 
-  while (chunkIndex < totalChunks && !isCancelled) {
+  while (chunkIndex < totalChunks && !isCancelled && fileRaf != null) {
     if (isPaused) {
       await Future.delayed(const Duration(milliseconds: 50));
       continue;
@@ -285,21 +303,9 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
     final remaining = args.fileSize - bytesDone;
     final currentSize = remaining < args.chunkSize ? remaining : args.chunkSize;
 
-    // Seek explicitly before every read
-    try {
-      await fileRaf.setPosition(chunkIndex * args.chunkSize);
-    } catch (e) {
-      sendError('Seek to chunk $chunkIndex failed: $e');
-      for (final s in sockets) { try { s.destroy(); } catch (_) {} }
-      await fileRaf.close();
-      return;
-    }
-
     final chunkData = await fileRaf.read(currentSize);
     if (chunkData.length != currentSize) {
       sendError('Short read: read ${chunkData.length} B, expected $currentSize B');
-      for (final s in sockets) { try { s.destroy(); } catch (_) {} }
-      await fileRaf.close();
       return;
     }
 
@@ -334,8 +340,6 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
 
     if (!chunkSent || sockets.isEmpty) {
       sendError('All data sockets failed sending chunk $chunkIndex');
-      for (final s in sockets) { try { s.destroy(); } catch (_) {} }
-      await fileRaf.close();
       return;
     }
 
@@ -343,8 +347,10 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
     bytesSinceFlush += chunkData.length;
     chunkIndex++;
 
-    // Bounded periodic flush: pushes bytes onto the wire and applies natural TCP backpressure
+    // Bounded adaptive flush: pushes bytes onto the wire and tunes flush size
+    // to actual router/hotspot capacity to prevent queue overload/stalls.
     if (bytesSinceFlush >= flushEveryBytes) {
+      final flushStartMs = DateTime.now().millisecondsSinceEpoch;
       final flushFutures = <Future<void>>[];
       for (final c in List<_SocketFlowControl>.from(socketControllers)) {
         if (!c.isDead) {
@@ -358,6 +364,20 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
       }
       await Future.wait(flushFutures);
 
+      final flushElapsedMs = DateTime.now().millisecondsSinceEpoch - flushStartMs;
+      if (flushElapsedMs > 0) {
+        final flushBps = bytesSinceFlush * 1000.0 / flushElapsedMs;
+        final flushMbps = flushBps / (1024 * 1024);
+        if (flushMbps < 10.0) {
+          // Router/hotspot queue congested: flush every chunk smoothly
+          flushEveryBytes = args.chunkSize;
+        } else if (flushMbps >= 25.0) {
+          // Healthy fast router: ramp up toward configured ceiling
+          final stepped = flushEveryBytes + args.chunkSize;
+          flushEveryBytes = stepped < args.flushInterval ? stepped : args.flushInterval;
+        }
+      }
+
       for (int cIdx = socketControllers.length - 1; cIdx >= 0; cIdx--) {
         if (socketControllers[cIdx].isDead) {
           socketControllers.removeAt(cIdx);
@@ -368,7 +388,6 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
 
       if (sockets.isEmpty) {
         sendError('All data sockets died during flush at chunk $chunkIndex');
-        await fileRaf.close();
         return;
       }
       bytesSinceFlush = 0;
@@ -402,7 +421,10 @@ Future<void> isolateSenderEntry(SenderIsolateArgs args) async {
     (c) => c.flush().timeout(const Duration(seconds: 30)).catchError((_) {}),
   );
   await Future.wait(finalFlushes);
-  try { await fileRaf.close(); } catch (_) {}
+  if (fileRaf != null) {
+    try { await fileRaf.close(); } catch (_) {}
+    raf = null;
+  }
 
   // Acknowledging phase: wait for receiver to verify file integrity on disk
   args.replyPort.send(SenderTelemetry(
